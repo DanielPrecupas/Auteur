@@ -151,26 +151,56 @@ def test_style_stack_posterizes_and_pixelates():
     st = scene.auteur_style
     st.pixel_size, st.levels, st.dither, st.mono = 4, 2, 1.0, False
     style.setup(scene)
+    assert scene.view_settings.view_transform == "Standard"  # nothing re-grades the palette
     group = style.group_node(scene)
     assert group is not None
-    img = bpy.data.images[style.BAYER_NAME]
+    img = bpy.data.images[style.THRESHOLD_NAME]
     assert tuple(img.size) == (64, 48)
     path = os.path.join(tempfile.mkdtemp(), "out.png")
     scene.render.filepath = path
     scene.render.image_settings.file_format = "PNG"
-    bpy.ops.render.render(write_still=True)
-    out = bpy.data.images.load(path)
-    px = np.array(out.pixels[:]).reshape(48, 64, 4)[..., :3]
+
+    def render():
+        bpy.ops.render.render(write_still=True)
+        out = bpy.data.images.load(path, check_existing=False)
+        px = np.array(out.pixels[:]).reshape(48, 64, 4)[..., :3]
+        bpy.data.images.remove(out)
+        return px
+
+    px = render()  # RGB levels: 2 levels per channel -> pure 0 or 1
     for c in range(3):
-        assert len(np.unique(np.round(px[..., c], 3))) <= st.levels + 1, np.unique(px[..., c])
-    assert px.mean() > 0.1, f"style crushed image to black: mean {px.mean()}"
+        assert set(np.unique(np.round(px[..., c], 3))) <= {0.0, 1.0}, np.unique(px[..., c])
+    lit = px[px.sum(-1) > 0]  # background is solid black now; the cube must still come through
+    assert len(lit) > 50 and lit.mean() > 0.3, f"style crushed image to black: {len(lit)} lit, mean {lit.mean()}"
     block = px[0:4, 0:4]
     assert np.allclose(block, block[0, 0], atol=1e-3)
+
+    # Tone ramp: every output pixel is exactly one of the palette's colors (Ditherling's lcd preset).
+    st.preset = "lcd"
+    assert st.mono
+    px = render()
+    want = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in style.PRESET["lcd"][2]])
+    got = np.unique(np.round(px.reshape(-1, 3) * 255).astype(int), axis=0)
+    for c in got:
+        assert np.abs(want - c).max(axis=1).min() <= 1, (c, want)
+    assert len(got) >= 2, got
+    corner = np.round(px[0, 0] * 255)  # Solid Background: the world is the darkest palette color, flat
+    assert np.abs(corner - [0x0f, 0x38, 0x0f]).max() <= 1, corner
+    assert np.allclose(px[:6, :6], px[0, 0], atol=1e-3)
+
+    # Pattern maps match Ditherling: every threshold used once, values in (0, 1).
+    for algo in ("bayer8", "dot8", "lines", "blue"):
+        m = style.threshold_map(algo)
+        n = m.shape[0]
+        assert np.allclose(np.sort(m.ravel()), (np.arange(n * n) + 0.5) / (n * n)), algo
+    st.algo = "dot8"
+    assert bpy.data.images[style.THRESHOLD_NAME]["auteur_algo"] == "dot8"
+
     # resolution change must rebuild the dither image (was a crash in render_pre)
     scene.render.resolution_x, scene.render.resolution_y = 32, 24
     style.sync(scene)
-    assert tuple(bpy.data.images[style.BAYER_NAME].size) == (32, 24)
-    assert style.group_node(scene).node_tree.nodes["Bayer"].image == bpy.data.images[style.BAYER_NAME]
+    assert tuple(bpy.data.images[style.THRESHOLD_NAME].size) == (32, 24)
+    assert style.group_node(scene).node_tree.nodes["Threshold"].image == bpy.data.images[style.THRESHOLD_NAME]
 
 
 LLF_HEADER = ("Timecode,BlendShapeCount,EyeBlinkLeft,EyeLookDownLeft,EyeLookInLeft,EyeLookOutLeft,EyeLookUpLeft,"
@@ -517,6 +547,115 @@ def test_bad_csv_is_rejected():
         assert "Live Link Face" in str(e)
 
 
+def _chain_armature(name, bones):
+    """bones: [(name, head, tail, parent)] -> armature object linked to the scene."""
+    arm = bpy.data.armatures.new(name)
+    obj = bpy.data.objects.new(name, arm)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    for bname, head, tail, parent in bones:
+        b = arm.edit_bones.new(bname)
+        b.head, b.tail = head, tail
+        if parent:
+            b.parent = arm.edit_bones[parent]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return obj
+
+
+def test_attach_head_rides_chest_and_hides_body_head():
+    from auteur import body
+    from mathutils import Euler, Vector
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    rig = _chain_armature("Body", [
+        ("pelvis", (0, 0, 1.0), (0, 0, 1.2), None),
+        ("spine2", (0, 0, 1.2), (0, 0, 1.4), "pelvis"),
+        ("neck", (0, 0, 1.4), (0, 0, 1.5), "spine2"),
+        ("head", (0, 0, 1.5), (0, 0, 1.7), "neck"),
+    ])
+    # one vertex per bone, fully weighted to it
+    me = bpy.data.meshes.new("BodyMesh")
+    me.from_pydata([(0, 0, 1.1), (0, 0, 1.3), (0, 0, 1.45), (0, 0, 1.6)], [], [])
+    mesh = bpy.data.objects.new("BodyMesh", me)
+    bpy.context.scene.collection.objects.link(mesh)
+    for i, bname in enumerate(("pelvis", "spine2", "neck", "head")):
+        mesh.vertex_groups.new(name=bname).add([i], 1.0, "REPLACE")
+    mod = mesh.modifiers.new("Armature", "ARMATURE")
+    mod.object = rig
+
+    head_rig = _chain_armature("Ada_head_rig", [
+        ("spine_05", (0, 0, 2.9), (0, 0, 3.0), None),
+        ("neck_01", (0, 0, 3.0), (0, 0, 3.1), "spine_05"),
+        ("head", (0, 0, 3.1), (0, 0, 3.3), "neck_01"),
+    ])
+    for pb in head_rig.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+
+    chest, hidden = body.attach_head(head_rig, rig)
+    assert chest == "spine2" and hidden == 2, (chest, hidden)
+    dg = bpy.context.evaluated_depsgraph_get()
+    assert len(mesh.evaluated_get(dg).data.vertices) == 2  # body neck + head masked away
+
+    def neck_base():
+        bpy.context.view_layer.update()
+        return head_rig.matrix_world @ head_rig.pose.bones["neck_01"].head
+
+    assert (neck_base() - Vector((0, 0, 1.4))).length < 1e-4  # snapped onto the body's neck
+    offset = rig.pose.bones["spine2"].matrix.inverted() @ (rig.matrix_world.inverted() @ neck_base())
+    rig.pose.bones["pelvis"].rotation_mode = rig.pose.bones["spine2"].rotation_mode = "XYZ"
+    for pel, sp in (((0.7, 0, 0), (0.6, 0.3, 0)), ((-0.4, 0.2, 1.0), (0.9, -0.5, 0.4))):
+        rig.pose.bones["pelvis"].rotation_euler = pel
+        rig.pose.bones["spine2"].rotation_euler = sp
+        bpy.context.view_layer.update()
+        want = rig.matrix_world @ (rig.pose.bones["spine2"].matrix @ offset)
+        assert (neck_base() - want).length < 1e-4, (neck_base(), want)  # rigid, no compounding
+    # the head's own bones stay free for the iPhone
+    head_rig.pose.bones["head"].rotation_quaternion = Euler((0, 0, 0.5)).to_quaternion()
+    bpy.context.view_layer.update()
+    assert all(not pb.constraints for pb in head_rig.pose.bones)
+    body.detach_head(head_rig, rig)
+    assert head_rig.parent is None and not mesh.modifiers.get(body.MASK_NAME)
+
+
+def test_body_mirror_payload_reflects_and_swaps_sides():
+    import dataclasses
+    from auteur import body
+    from mathutils import Matrix, Vector
+
+    @dataclasses.dataclass(frozen=True)
+    class Pose:  # same fields as PoseCap's PosePayload
+        global_orient: list
+        body_pose: list
+        left_hand_pose: list
+        right_hand_pose: list
+        jaw_pose: list
+        betas: list
+        expression: list
+        transl: list
+
+    rnd = random.Random(3)
+    aa = lambda: [rnd.uniform(-1, 1) for _ in range(3)]  # noqa: E731
+    pose = Pose(aa(), [aa() for _ in range(21)], [aa() for _ in range(15)], [aa() for _ in range(15)],
+                aa(), [0.0] * 10, [0.0] * 10, [0.3, 0.1, 2.0])
+    m = body.mirror_payload(pose)
+    names = body.SMPLX_BODY
+    li, ri = names.index("left_elbow"), names.index("right_elbow")
+
+    def rot(v):
+        v = Vector(v)
+        return Matrix.Rotation(v.length, 3, v.normalized()) if v.length else Matrix.Identity(3)
+
+    M = Matrix.Diagonal((-1, 1, 1))
+    want = M @ rot(pose.body_pose[ri]) @ M  # her left elbow = your right elbow, reflected
+    got = rot(m.body_pose[li])
+    assert all(abs(want[i][j] - got[i][j]) < 1e-6 for i in range(3) for j in range(3))
+    assert m.body_pose[names.index("spine2")] == body._reflect(pose.body_pose[names.index("spine2")])
+    assert m.left_hand_pose[0] == body._reflect(pose.right_hand_pose[0])
+    assert m.transl == [-0.3, 0.1, 2.0]
+    assert body.mirror_payload(m) == pose  # mirroring twice gives you back
+
+
 def test_pixel_art_render_remap_and_live_group():
     import pixel_art
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -548,6 +687,165 @@ def test_pixel_art_render_remap_and_live_group():
         assert vals == {"PA_Size": 4.0, "PA_Steps": 3.0, "PA_Dither": 0.5}, vals
     finally:
         pixel_art.unregister()
+
+
+def test_pixel_glass_is_clean_see_through_at_one_sample():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    bpy.ops.mesh.primitive_plane_add(size=6, location=(0, 3, 0), rotation=(math.pi / 2, 0, 0))
+    wall = bpy.context.object
+    red = bpy.data.materials.new("red")
+    red.diffuse_color = (1, 0, 0, 1)
+    bsdf = next(n for n in red.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf.inputs["Emission Color"].default_value = (1, 0, 0, 1)
+    bsdf.inputs["Emission Strength"].default_value = 1.0
+    wall.data.materials.append(red)
+    bpy.ops.mesh.primitive_cylinder_add(radius=1, depth=1, location=(0, 0, 0))
+    vat = bpy.context.object
+    vat.scale = (1, 1, 2)
+    bpy.ops.object.select_all(action="DESELECT")
+    vat.select_set(True)
+    bpy.context.view_layer.objects.active = vat
+
+    assert bpy.ops.auteur.pixel_glass() == {"FINISHED"}
+    mat = vat.active_material
+    assert mat.name == style.GLASS_NAME and mat.surface_render_method == "BLENDED"
+    assert mat.use_backface_culling and not mat.use_transparency_overlap
+    assert tuple(vat.scale) == (1, 1, 1) and abs(vat.dimensions.z - 2.0) < 1e-4, (vat.scale, vat.dimensions)
+
+    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+    scene.collection.objects.link(cam)
+    cam.location, cam.rotation_euler = (0, -6, 0), (math.pi / 2, 0, 0)
+    scene.camera = cam
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.eevee.taa_render_samples = 1
+    scene.render.resolution_x = scene.render.resolution_y = 96
+    scene.render.resolution_percentage = 100
+    scene.render.use_compositing = False
+    path = os.path.join(tempfile.gettempdir(), "auteur_glass.png")
+    scene.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+    img = bpy.data.images.load(path)
+    px = np.array(img.pixels[:]).reshape(96, 96, 4)
+    bpy.data.images.remove(img)
+    middle = px[40:56, 40:56, :3]  # glass middle, red wall behind it
+    assert middle[..., 0].mean() > 0.2 and middle[..., 0].mean() > middle[..., 2].mean(), middle.mean((0, 1))
+    assert middle.std((0, 1)).max() < 0.02, middle.std((0, 1))  # flat, no transparency speckle
+
+
+def test_shot_board_frames_follows_and_records_cuts():
+    from auteur import shots
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    scene.render.resolution_x, scene.render.resolution_y = 1920, 1080
+    rig = _chain_armature("Actor", [
+        ("spine", (0, 0, 1.0), (0, 0, 1.4), None),
+        ("head", (0, 0, 1.5), (0, 0, 1.75), "spine"),
+        ("eye_L", (0.03, -0.09, 1.62), (0.03, -0.11, 1.62), "head"),
+        ("eye_R", (-0.03, -0.09, 1.62), (-0.03, -0.11, 1.62), "head"),
+    ])
+    bpy.ops.object.select_all(action="DESELECT")
+    rig.select_set(True)
+    bpy.context.view_layer.objects.active = rig
+    assert bpy.ops.auteur.shots_build() == {"FINISHED"}
+    cams = shots.shot_cameras(scene)
+    assert [c["auteur_shot"] for c in cams] == [s[0] for s in shots.SHOTS]
+    eyes = Vector((0, -0.09, 1.62))
+
+    def where(key):
+        bpy.context.view_layer.update()
+        cam = next(c for c in cams if c["auteur_shot"] == key)
+        return cam, world_to_camera_view(scene, cam, eyes)
+
+    cam, p = where("1")  # extreme close-up: eyes dead centre, camera in front (-Y)
+    assert abs(p.x - 0.5) < 0.02 and abs(p.y - 0.5) < 0.02 and p.z > 0, p
+    assert cam.matrix_world.translation.y < -0.2
+    _, p = where("4")  # medium shot: eyes on the upper third
+    assert abs(p.x - 0.5) < 0.02 and abs(p.y - 2 / 3) < 0.03, p
+    cam, p = where("6")  # profile: from the side
+    assert abs(cam.matrix_world.translation.x) > 5 * abs(cam.matrix_world.translation.y - eyes.y), cam.matrix_world
+    assert 0 < p.x < 1 and 0 < p.y < 1
+
+    # Follows the actor walking, not the head turning.
+    before = cam.matrix_world.copy()
+    rig.location = (1.0, 0, 0)
+    bpy.context.view_layer.update()
+    assert (cam.matrix_world.translation - before.translation - Vector((1, 0, 0))).length < 1e-4
+    rig.pose.bones["head"].rotation_mode = "XYZ"
+    rig.pose.bones["head"].rotation_euler = (0, 0, 0.6)
+    bpy.context.view_layer.update()
+    turned = cam.matrix_world.to_quaternion().rotation_difference(before.to_quaternion()).angle
+    assert turned < 1e-4, turned
+    rig.location = (0, 0, 0)
+    rig.pose.bones["head"].rotation_euler = (0, 0, 0)
+
+    # Cuts while recording become camera markers; lights become constant keys.
+    assert shots.cut_to(scene, "2", frame=10).name.startswith("Shot 2")
+    shots.cut_to(scene, "6", frame=30)
+    shots.light_to(scene, 1, frame=10)   # Rembrandt
+    shots.light_to(scene, 6, frame=30)   # Red Alarm
+    marks = sorted((m.frame, m.camera["auteur_shot"]) for m in scene.timeline_markers)
+    assert marks == [(10, "2"), (30, "6")], marks
+    key = bpy.data.objects["Auteur Key"]
+    scene.frame_set(20)
+    assert scene.camera["auteur_shot"] == "2"
+    assert abs(key.data.energy - 80) < 1e-4 and key.data.color[1] > 0.8, (key.data.energy, key.data.color[:])
+    scene.frame_set(29)
+    assert abs(key.data.energy - 80) < 1e-4  # constant: no fade into the next setup
+    scene.frame_set(31)
+    assert scene.camera["auteur_shot"] == "6" and key.data.color[1] < 0.1, key.data.color[:]
+    assert bpy.data.objects["Auteur Under"].data.energy == 0
+
+    shots.clear_cuts(scene)
+    assert not scene.timeline_markers and key.animation_data is None
+
+
+def test_ditherling_link_paths_clip_and_restore():
+    from auteur import ditherlink
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    auteur.register()
+    scene = bpy.context.scene
+    folder = tempfile.mkdtemp()
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "Shot.blend"))
+    assert ditherlink.live_path(scene) == os.path.join(folder, "Shot.live.png")
+    scene.auteur_link.live_path = os.path.join(folder, "mine")  # no extension: Ditherling's picker wants images
+    assert ditherlink.live_path(scene) == os.path.join(folder, "mine.png")
+    scene.auteur_link.live_path = folder + os.sep
+    assert ditherlink.live_path(scene) == os.path.join(folder, "auteur.live.png")
+    scene.auteur_link.live_path = os.path.join(folder, "Shot.blend", "x.png")  # "folder" is a file: unwritable
+    assert not ditherlink.writable(ditherlink.live_path(scene))
+    scene.auteur_link.live_path = ""
+
+    style.setup(scene)
+    scene.render.image_settings.file_format = "JPEG"
+    scene.render.filepath = "//my_frames_"
+    before = ditherlink.snapshot(scene)
+
+    # Live: style muted while linked, handlers on; all back after stop.
+    path = ditherlink.start(bpy.context)
+    assert path.endswith("Shot.live.png") and not scene.auteur_style.enabled
+    assert ditherlink._on_change in bpy.app.handlers.depsgraph_update_post
+    ditherlink.write_atomic(lambda tmp: open(tmp, "wb").write(b"png"), path)
+    assert open(path, "rb").read() == b"png" and not os.path.exists(path + ".tmp.png")
+    ditherlink.stop(scene)
+    assert scene.auteur_style.enabled and ditherlink._on_change not in bpy.app.handlers.depsgraph_update_post
+
+    # Final clip: a real H.264 .mp4 of 3 frames, then the user's output settings come back.
+    scene.frame_start, scene.frame_end = 1, 3
+    scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 64, 48, 100
+    scene.render.engine = "BLENDER_WORKBENCH"
+    prefix = ditherlink.prepare_clip(scene)
+    assert scene.render.image_settings.file_format == "FFMPEG" and scene.render.ffmpeg.codec == "H264"
+    assert not scene.auteur_style.enabled
+    bpy.ops.render.render(animation=True)
+    clips = [f for f in os.listdir(folder) if f.startswith("Shot_for_ditherling_") and f.endswith(".mp4")]
+    assert clips and os.path.getsize(os.path.join(folder, clips[0])) > 0, (prefix, os.listdir(folder))
+    assert ditherlink.snapshot(scene) == before, (ditherlink.snapshot(scene), before)
+    assert scene.auteur_style.enabled
 
 
 if __name__ == "__main__":

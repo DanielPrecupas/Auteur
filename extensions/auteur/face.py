@@ -561,6 +561,7 @@ def recenter_head():
 def start_record():
     live.recording, live.samples = True, []
     live.rec_start_frame = bpy.context.scene.frame_current
+    live.rec_start_time = time.perf_counter()  # shot cuts made while recording are timed from here
     live.rec_head_zero = live.head_zero
 
 

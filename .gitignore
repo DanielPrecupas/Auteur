@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 *.blend1
 renders/
+*.live.png
+*.live.png.tmp.png
+*_for_ditherling_*.mp4
