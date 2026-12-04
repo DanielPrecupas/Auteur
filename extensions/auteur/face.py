@@ -369,6 +369,11 @@ class MHSolver:
         self.gui_names = [reader.getGUIControlName(i) for i in range(reader.getGUIControlCount())]
 
     def solve(self, raw):
+        # Character DNA swaps its RigLogic instance at runtime (re-sync, undo, append):
+        # fetch it fresh every frame instead of holding a wrapper that may be destroyed.
+        self.hi, self.hm = self.inst.head_instance, self.inst.head_manager
+        if self.hi is None or getattr(self.hi, "_instance", True) is None or self.hm is None:
+            raise RuntimeError("Character DNA head rig isn't initialized")
         for s, r in self.pairs:
             self.hi.setRawControl(r, float(raw[s]))
         self.hm.mapRawToGUIControls(self.hi)
@@ -433,6 +438,28 @@ class _Live:
     rig_saved_action = None
     head_zero = None  # (pitch, yaw, roll) treated as "looking straight ahead"
     rec_head_zero = None
+    paused_lineart = []  # [(object, modifier)] hidden in the viewport while live
+
+
+def _pause_lineart():
+    """Line Art re-traces the whole scene on every pose change (~0.4 s on a MetaHuman
+    head), which drops the live preview to a few fps. Hide it in the viewport while
+    live; renders are unaffected (show_render is left alone)."""
+    live.paused_lineart = []
+    for obj in bpy.context.scene.objects:
+        for mod in getattr(obj, "modifiers", ()):
+            if mod.type == "LINEART" and mod.show_viewport:
+                mod.show_viewport = False
+                live.paused_lineart.append((obj.name, mod.name))
+
+
+def _restore_lineart():
+    for obj_name, mod_name in live.paused_lineart:
+        obj = bpy.data.objects.get(obj_name)
+        mod = obj.modifiers.get(mod_name) if obj else None
+        if mod is not None:
+            mod.show_viewport = True
+    live.paused_lineart = []
 
 
 live = _Live()
@@ -491,6 +518,7 @@ def start_live(gui, port=DEFAULT_PORT, mirror=False):
     if rig is not None and rig.animation_data and rig.animation_data.action:
         live.rig_saved_action = rig.animation_data.action.name
         rig.animation_data.action = None
+    _pause_lineart()
     if not bpy.app.timers.is_registered(tick):
         bpy.app.timers.register(tick, first_interval=0.0)
 
@@ -510,6 +538,7 @@ def stop_live():
                 rig.animation_data_create()
             if rig.animation_data.action is None:
                 performance._assign(rig, bpy.data.actions.get(live.rig_saved_action))
+        _restore_lineart()
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
 
@@ -558,12 +587,18 @@ def stop_record():
 
 
 def _solver(gui):
-    if live.solver is None or live.solver.inst.face_board != gui or live.solver.mirror != live.mirror:
-        inst = cdna_instance(gui)
-        if inst is None:
-            raise RuntimeError("MetaHuman stream needs a Character DNA rig for this face board")
-        live.solver = MHSolver(inst, live.mirror)
-    return live.solver
+    inst = cdna_instance(gui)
+    if inst is None:
+        raise RuntimeError("MetaHuman stream needs a Character DNA rig for this face board")
+    s = live.solver
+    try:
+        same_board = s is not None and s.inst.face_board == gui
+    except ReferenceError:
+        same_board = False
+    if not same_board or s.mirror != live.mirror:
+        live.solver = s = MHSolver(inst, live.mirror)
+    s.inst = inst  # the RNA handle goes stale across file loads / undo
+    return s
 
 
 def tick():

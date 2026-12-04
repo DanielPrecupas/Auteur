@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+
+id = "pixel_art"
+version = "3.3.0"
+name = "Pixel Art Tools"
+tagline = "Pixel-art render setup, palette and live dithered preview"
+maintainer = "Auteur"
+type = "add-on"
+
+tags = ["Render", "Compositing"]
+
+blender_version_min = "5.0.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
