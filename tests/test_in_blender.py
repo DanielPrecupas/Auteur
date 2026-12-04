@@ -517,6 +517,39 @@ def test_bad_csv_is_rejected():
         assert "Live Link Face" in str(e)
 
 
+def test_pixel_art_render_remap_and_live_group():
+    import pixel_art
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    pixel_art.register()
+    try:
+        scene = bpy.context.scene
+        scene.frame_start, scene.frame_end = 1, 120
+        p = scene.pixelart_props
+        p.resolution_preset, p.base_fps, p.anim_fps = '320x180', 24, 8
+        assert bpy.ops.pixelart.apply_render_settings() == {'FINISHED'}
+        r = scene.render
+        assert r.engine == 'BLENDER_EEVEE' and r.filter_size == 0.0
+        assert (r.resolution_x, r.resolution_y, r.fps) == (320, 180, 8)
+        assert (r.frame_map_old, r.frame_map_new) == (24, 8)
+        assert (scene.frame_start, scene.frame_end) == (0, 40)
+        bpy.ops.pixelart.apply_render_settings()  # re-apply must not shrink again
+        assert scene.frame_end == 40
+        p.anim_fps = 24
+        bpy.ops.pixelart.apply_render_settings()
+        assert (scene.frame_start, scene.frame_end) == (1, 120)
+
+        assert bpy.ops.pixelart.create_material() == {'FINISHED'}
+        drv = bpy.data.node_groups['PixelArt_Dithering'].animation_data.drivers[0]
+        assert drv.driver.variables[0].targets[0].id == scene
+
+        g = pixel_art._live_group(scene, p)
+        p.live_pixel_size, p.live_colors, p.live_dither = 4, 3, 0.5
+        vals = {n: g.nodes[n].outputs[0].default_value for n in ("PA_Size", "PA_Steps", "PA_Dither")}
+        assert vals == {"PA_Size": 4.0, "PA_Steps": 3.0, "PA_Dither": 0.5}, vals
+    finally:
+        pixel_art.unregister()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

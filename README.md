@@ -6,6 +6,15 @@
 
 **Status:** Concept / proposed architecture. The capabilities described below are design goals, not a claim that an integrated application already exists.
 
+## What works today
+
+Two Blender 5.x extensions, ready to install from `dist/`:
+
+- **Auteur** (`extensions/auteur`): performance stylizer (smooth, exaggerate, on-twos, pose-to-pose), live iPhone face and head capture through Live Link Face onto MetaHuman (Character DNA) or ARKit face boards, Mirror Me, recorded takes, style stack.
+- **Pixel Art Tools** (`extensions/pixel_art`): pixel-art render setup, palette material, a live preview window with crisp pixels and Bayer dither, Pixel FPS time remapping, sprite/background export.
+
+Install: Blender > Edit > Preferences > Get Extensions > v menu > Install from Disk, pick a zip from `dist/`. Full setup on a new machine (Mac included): [docs/mac-setup.md](docs/mac-setup.md). Rebuild the zips with `python scripts/build_extensions.py`; run the tests with `blender --background --factory-startup --python-exit-code 1 --python tests/test_in_blender.py`.
+
 ## Overview
 
 Auteur is a proposed personal virtual production studio that makes creating animated films, cinematic sequences, 3D scenes and game assets as intuitive as directing actors on a film set.
