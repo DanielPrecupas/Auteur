@@ -17,6 +17,10 @@ import bpy
 import numpy as np
 
 from . import performance
+from .mh_controls import MH_STREAM_ORDER
+
+# Live Link Face (MetaHuman mode) sends these pinned at 1.0 on every frame: a permanent sneer.
+MH_STREAM_IGNORE = {"noseWrinkleUpperL", "noseWrinkleUpperR"}
 
 # Value order of the live stream and of the CSV columns after Timecode,BlendShapeCount.
 LLF_ORDER = (
@@ -156,17 +160,25 @@ def import_take(gui, path, start_frame=None, mirror=False):
     return bake_take(gui, t, curves, start_frame, mirror)
 
 
-def bake_take(gui, t, curves, start_frame=None, mirror=False):
-    """t: seconds from 0 (increasing); curves: {ARKit name: values}. Returns (take, frames, keyed)."""
+def _frame_times(t):
     scene = bpy.context.scene
     fps = scene.render.fps / scene.render.fps_base
-    start = scene.frame_start if start_frame is None else start_frame
     n = int(np.floor(t[-1] * fps)) + 1
-    frames_t = np.arange(n) / fps
-    targets = board_targets({k: np.interp(frames_t, t, v) for k, v in curves.items()}, mirror)
+    return n, np.arange(n) / fps
 
-    take = performance.new_take(gui)
-    take.name = take.name.replace("_Take_", "_FaceTake_")
+
+def bake_take(gui, t, curves, start_frame=None, mirror=False):
+    """t: seconds from 0 (increasing); curves: {ARKit name: values}. Returns (take, frames, keyed)."""
+    n, frames_t = _frame_times(t)
+    targets = board_targets({k: np.interp(frames_t, t, v) for k, v in curves.items()}, mirror)
+    return bake_board(gui, targets, n, start_frame)
+
+
+def bake_board(gui, targets, n, start_frame=None):
+    """targets: {(control, axis): n per-frame values} -> new protected face take."""
+    scene = bpy.context.scene
+    start = scene.frame_start if start_frame is None else start_frame
+    take = performance.new_take(gui, "FaceTake")
     keyed = []
     for (ctrl, axis), values in targets.items():
         pb = gui.pose.bones.get("CTRL_" + ctrl)
@@ -175,23 +187,96 @@ def bake_take(gui, t, curves, start_frame=None, mirror=False):
         lo, hi = _limits(pb, axis)
         values = np.clip(values, lo, hi)
         idx = AXES.index(axis)
-        pb.keyframe_insert("location", index=idx, frame=start)
-        path_ = pb.path_from_id("location")
-        fc = next(f for f in performance.action_fcurves(gui, take)
-                  if f.data_path == path_ and f.array_index == idx)
-        co = np.empty(2 * n)
-        co[0::2] = start + np.arange(n)
-        co[1::2] = values
-        fc.keyframe_points.clear()
-        fc.keyframe_points.add(n)
-        fc.keyframe_points.foreach_set("co", co)
-        fc.keyframe_points.foreach_set("interpolation", [bpy.types.Keyframe.bl_rna.properties["interpolation"]
-                                                         .enum_items["LINEAR"].value] * n)
-        fc.update()
+        _key_curve(gui, take, pb, "location", idx, start, values)
         keyed.append(pb.name)
     if scene.frame_end < start + n - 1:
         scene.frame_end = start + n - 1
     return take, n, sorted(set(keyed))
+
+
+def _key_curve(obj, take, pb, prop, idx, start, values):
+    """Replace the take's curve for ``pb.prop[idx]`` with one linear key per frame."""
+    n = len(values)
+    pb.keyframe_insert(prop, index=idx, frame=start)
+    path_ = pb.path_from_id(prop)
+    fc = next(f for f in performance.action_fcurves(obj, take)
+              if f.data_path == path_ and f.array_index == idx)
+    co = np.empty(2 * n)
+    co[0::2] = start + np.arange(n)
+    co[1::2] = values
+    fc.keyframe_points.clear()
+    fc.keyframe_points.add(n)
+    fc.keyframe_points.foreach_set("co", co)
+    fc.keyframe_points.foreach_set("interpolation", [bpy.types.Keyframe.bl_rna.properties["interpolation"]
+                                                     .enum_items["LINEAR"].value] * n)
+    fc.update()
+
+
+# --- head rotation (Live Link Face MetaHuman mode) ---------------------------------
+# The stream's trailing floats: head yaw, roll, pitch in degrees (see head_euler),
+# then head position (unused). Spread over the neck
+# so it bends instead of hinging at the skull.
+HEAD_CHAIN = (("neck_01", 0.25), ("neck_02", 0.25), ("head", 0.5))
+HEAD_TAKE_KEY = "auteur_head_take"
+
+
+def head_euler(pyr, zero, mirror=False):
+    """Stream head (yaw, roll, pitch) degrees relative to ``zero`` -> armature-space XYZ radians.
+
+    Order measured live (turn / tilt / nod, one at a time): channel 0 follows a head turn,
+    channel 1 a tilt, channel 2 a nod (it rests ~-15..-20 with the phone below the face,
+    so looking up reads negative). Yaw: turning left reads positive; roll: right ear down
+    is positive (both checked live).
+    The rig faces -Y with Z up: looking up is -X, turning left is +Z, right ear down is -Y.
+    """
+    y, r, p = np.radians(np.asarray(pyr, dtype=float) - np.asarray(zero, dtype=float))
+    if mirror:
+        y, r = -y, -r
+    return p, -r, y
+
+
+def head_quats(rig, euler):
+    """[(pose bone, local quaternion)] that together turn the head by ``euler``."""
+    from mathutils import Euler
+    out = []
+    for name, w in HEAD_CHAIN:
+        pb = rig.pose.bones.get(name)
+        if pb is not None:
+            rest = pb.bone.matrix_local.to_quaternion()
+            out.append((pb, rest.inverted() @ Euler([w * a for a in euler]).to_quaternion() @ rest))
+    return out
+
+
+def apply_head(rig, euler):
+    for pb, q in head_quats(rig, euler):
+        pb.rotation_mode = "QUATERNION"
+        pb.rotation_quaternion = q
+
+
+def bake_head(rig, t, pyr, zero, mirror=False, start_frame=None):
+    """Bake (n, 3) head pitch/yaw/roll samples at times ``t`` into a new head take."""
+    n, frames_t = _frame_times(t)
+    start = bpy.context.scene.frame_start if start_frame is None else start_frame
+    per = np.stack([np.interp(frames_t, t, pyr[:, i]) for i in range(3)], axis=1)
+    frames = [head_quats(rig, head_euler(p, zero, mirror)) for p in per]
+    take = performance.new_take(rig, "HeadTake")
+    for k, (pb, _) in enumerate(frames[0]):
+        q = np.array([tuple(f[k][1]) for f in frames])  # head turns stay < 180°, so w > 0: no flips
+        for idx in range(4):
+            _key_curve(rig, take, pb, "rotation_quaternion", idx, start, q[:, idx])
+    return take
+
+
+def head_rig(gui):
+    inst = cdna_instance(gui)
+    return getattr(inst, "head_rig", None) if inst is not None else None
+
+
+def reset_head(rig):
+    for name, _ in HEAD_CHAIN:
+        pb = rig.pose.bones.get(name)
+        if pb is not None:
+            pb.rotation_quaternion = (1, 0, 0, 0)
 
 
 # --- live stream --------------------------------------------------------------
@@ -213,6 +298,120 @@ def parse_llf_packet(data):
     return t, values
 
 
+def parse_mh_packet(data):
+    """Live Link Face MetaHuman-mode packet -> (seconds or None, 251 raw values 0..1, head) or None.
+
+    Layout (little-endian, reverse-engineered from the app): u16 version, u16 id length,
+    device id, frame time (<ifii: frame, subframe, rate num, den), u16 count, count x u16
+    (value * 65535), then 6 floats: head pitch, yaw, roll (degrees), head position.
+    ``head`` is the (pitch, yaw, roll) array, or None if the packet has no trailer.
+    """
+    if len(data) < 4:
+        return None
+    id_len = struct.unpack_from("<H", data, 2)[0]
+    off = 4 + id_len
+    if len(data) < off + 18:
+        return None
+    frame, sub, num, den = struct.unpack_from("<ifii", data, off)
+    count = struct.unpack_from("<H", data, off + 16)[0]
+    if count != len(MH_STREAM_ORDER) or len(data) < off + 18 + 2 * count:
+        return None
+    raw = np.frombuffer(data, dtype="<u2", count=count, offset=off + 18) / 65535.0
+    t = (frame + sub) * den / num if num > 0 and den > 0 else None
+    tail = off + 18 + 2 * count
+    head = np.array(struct.unpack_from("<3f", data, tail)) if len(data) >= tail + 12 else None
+    return t, raw, head
+
+
+def parse_packet(data):
+    """-> ("mh" | "arkit", seconds or None, values, head pitch/yaw/roll or None) or None."""
+    p = parse_mh_packet(data)
+    if p is not None:
+        return ("mh",) + p
+    p = parse_llf_packet(data)
+    return None if p is None else ("arkit",) + p + (None,)
+
+
+# --- MetaHuman raw stream via Character DNA's RigLogic -------------------------------
+
+def cdna_instance(gui):
+    """Character DNA rig instance whose face board is ``gui`` (None if not available)."""
+    props = getattr(bpy.context.scene, "character_dna", None)
+    for inst in getattr(props, "rig_instance_list", ()):
+        if inst.face_board == gui:
+            return inst
+    return None
+
+
+def mh_mirror_name(name):
+    """Left/right counterpart of a MetaHuman raw control (eyeLookLeftL <-> eyeLookRightR)."""
+    name = re.sub("Left|Right", lambda m: "Right" if m.group() == "Left" else "Left", name)
+    return re.sub(r"([LR])((?:Ph\d)?)$", lambda m: ("R" if m.group(1) == "L" else "L") + m.group(2), name)
+
+
+class MHSolver:
+    """Raw MetaHuman controls -> face-board GUI values with the character's own RigLogic.
+
+    ``mirror``: the character acts as your mirror image (your left smile is her right).
+    """
+
+    def __init__(self, inst, mirror=False):
+        if not inst.head_initialized:
+            inst.head_initialize()
+        self.inst, self.mirror = inst, mirror
+        self.hi, self.hm, reader = inst.head_instance, inst.head_manager, inst.head_dna_reader
+        if self.hi is None or self.hm is None or reader is None:
+            raise RuntimeError("Character DNA head rig isn't initialized")
+        index = {reader.getRawControlName(i).split(".", 1)[-1]: i for i in range(reader.getRawControlCount())}
+        target = mh_mirror_name if mirror else (lambda n: n)
+        self.pairs = [(s, index[target(n)]) for s, n in enumerate(MH_STREAM_ORDER)
+                      if target(n) in index and n not in MH_STREAM_IGNORE]
+        self.gui_names = [reader.getGUIControlName(i) for i in range(reader.getGUIControlCount())]
+
+    def solve(self, raw):
+        for s, r in self.pairs:
+            self.hi.setRawControl(r, float(raw[s]))
+        self.hm.mapRawToGUIControls(self.hi)
+        return self.hi.getGUIControlValues()
+
+    def apply(self, gui, raw):
+        """Live: pose the face board; Character DNA re-evaluates the head on depsgraph update.
+
+        Writes the solved values straight onto the bones. (Character DNA's
+        apply_gui_controls_to_face_board re-reads ``head_instance``, which re-syncs the
+        instance *from* the board first, so it would just write the old pose back.)
+        """
+        vals = self.solve(raw)
+        if getattr(self, "_plan_for", None) != gui.name:
+            plan = []
+            for i, name in enumerate(self.gui_names):
+                bone, _, attr = name.partition(".")
+                pb = gui.pose.bones.get(bone)
+                if pb is not None and attr in ("tx", "ty", "tz"):
+                    plan.append((i, pb, AXES.index(attr[1]), *_limits(pb, attr[1])))
+            self._plan, self._plan_for = plan, gui.name
+        for i, pb, idx, lo, hi in self._plan:
+            v = min(hi, max(lo, vals[i]))
+            if pb.location[idx] != v:
+                pb.location[idx] = v
+
+    def targets(self, raw_frames):
+        """(n, 251) raw per frame -> {(control, axis): n values} for bake_board."""
+        vals = np.array([self.solve(r) for r in raw_frames])
+        out = {}
+        for i, name in enumerate(self.gui_names):
+            bone, _, attr = name.partition(".")
+            if bone.startswith("CTRL_") and attr in ("tx", "ty", "tz"):
+                out[(bone[5:], attr[1])] = vals[:, i]
+        return out
+
+
+def bake_mh_take(gui, solver, t, raw, start_frame=None):
+    n, frames_t = _frame_times(t)
+    frames = np.stack([np.interp(frames_t, t, raw[:, i]) for i in range(raw.shape[1])], axis=1)
+    return bake_board(gui, solver.targets(frames), n, start_frame)
+
+
 class _Live:
     sock = None
     gui = ""
@@ -224,9 +423,24 @@ class _Live:
     packets = 0
     last_packet = 0.0
     rec_start_frame = None
+    mode = None  # "mh" (MetaHuman raw controls) or "arkit" (52 blendshapes)
+    solver = None
+    error = ""
+    preview_fps = 0.0
+    fps_count = 0
+    fps_t0 = 0.0
+    rig = ""  # Character DNA head rig the head rotation goes to ("" if none)
+    rig_saved_action = None
+    head_zero = None  # (pitch, yaw, roll) treated as "looking straight ahead"
+    rec_head_zero = None
 
 
 live = _Live()
+
+
+def head_enabled():
+    s = getattr(bpy.context.scene, "auteur_face", None)
+    return s is None or s.head
 _compiled = {}
 
 
@@ -267,10 +481,16 @@ def start_live(gui, port=DEFAULT_PORT, mirror=False):
     sock.setblocking(False)
     live.sock, live.gui, live.port, live.mirror = sock, gui.name, port, mirror
     live.packets, live.last_packet, live.recording, live.samples = 0, 0.0, False, []
+    live.mode, live.solver, live.error = None, None, ""
     ad = gui.animation_data
     live.saved_action = ad.action.name if ad and ad.action else None
     if ad:
         ad.action = None  # a playing take would fight the live pose
+    rig = head_rig(gui)
+    live.rig, live.head_zero, live.rig_saved_action = (rig.name if rig else ""), None, None
+    if rig is not None and rig.animation_data and rig.animation_data.action:
+        live.rig_saved_action = rig.animation_data.action.name
+        rig.animation_data.action = None
     if not bpy.app.timers.is_registered(tick):
         bpy.app.timers.register(tick, first_interval=0.0)
 
@@ -284,13 +504,25 @@ def stop_live():
         gui = bpy.data.objects.get(live.gui)
         if gui and live.saved_action and gui.animation_data and gui.animation_data.action is None:
             gui.animation_data.action = bpy.data.actions.get(live.saved_action)
+        rig = bpy.data.objects.get(live.rig) if live.rig else None
+        if rig is not None and live.rig_saved_action:
+            if rig.animation_data is None:
+                rig.animation_data_create()
+            if rig.animation_data.action is None:
+                performance._assign(rig, bpy.data.actions.get(live.rig_saved_action))
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
+
+
+def recenter_head():
+    """Treat the next head pose from the iPhone as "looking straight ahead"."""
+    live.head_zero = None
 
 
 def start_record():
     live.recording, live.samples = True, []
     live.rec_start_frame = bpy.context.scene.frame_current
+    live.rec_head_zero = live.head_zero
 
 
 def stop_record():
@@ -298,18 +530,40 @@ def stop_record():
     live.recording = False
     samples, live.samples = live.samples, []
     gui = bpy.data.objects.get(live.gui)
+    mode = samples[-1][0] if samples else None
+    samples = [s for s in samples if s[0] == mode]
     if gui is None or len(samples) < 2:
         return None
-    stamps = np.array([s[0] for s in samples])
-    arrival = np.array([s[1] for s in samples])
+    stamps = np.array([s[1] for s in samples])
+    arrival = np.array([s[2] for s in samples])
     t = stamps if np.all(np.isfinite(stamps)) and np.all(np.diff(stamps) > 0) else arrival
     t = t - t[0]
-    vals = np.array([s[2] for s in samples])
-    curves = {name: vals[:, i] for i, name in enumerate(LLF_ORDER) if name in ARKIT_TO_BOARD}
-    result = bake_take(gui, t, curves, live.rec_start_frame, live.mirror)
+    vals = np.array([s[3] for s in samples])
+    if mode == "mh":
+        result = bake_mh_take(gui, _solver(gui), t, vals, live.rec_start_frame)
+    else:
+        curves = {name: vals[:, i] for i, name in enumerate(LLF_ORDER) if name in ARKIT_TO_BOARD}
+        result = bake_take(gui, t, curves, live.rec_start_frame, live.mirror)
     live.saved_action = result[0].name
     gui.animation_data.action = None  # keep previewing live; the take is saved
+    rig = bpy.data.objects.get(live.rig) if live.rig else None
+    heads = [s[4] for s in samples]
+    if (rig is not None and head_enabled() and all(h is not None for h in heads)):
+        zero = live.rec_head_zero if live.rec_head_zero is not None else heads[0]
+        head = bake_head(rig, t, np.array(heads), zero, live.mirror, live.rec_start_frame)
+        result[0][HEAD_TAKE_KEY] = head.name
+        live.rig_saved_action = head.name
+        rig.animation_data.action = None
     return result
+
+
+def _solver(gui):
+    if live.solver is None or live.solver.inst.face_board != gui or live.solver.mirror != live.mirror:
+        inst = cdna_instance(gui)
+        if inst is None:
+            raise RuntimeError("MetaHuman stream needs a Character DNA rig for this face board")
+        live.solver = MHSolver(inst, live.mirror)
+    return live.solver
 
 
 def tick():
@@ -323,25 +577,44 @@ def tick():
             break
         except OSError:
             break
-        p = parse_llf_packet(data)
+        p = parse_packet(data)
         if p is None:
             continue
         now = time.perf_counter()
-        latest, live.last_packet = p, now
+        latest, live.last_packet, live.mode = p, now, p[0]
         live.packets += 1
         if live.recording:
-            live.samples.append((p[0] if p[0] is not None else float("nan"), now, p[1]))
+            live.samples.append((p[0], p[1] if p[1] is not None else float("nan"), now, p[2], p[3]))
     gui = bpy.data.objects.get(live.gui)
     if gui is None:
         stop_live()
         return None
     if latest is not None:
-        apply_values(gui, latest[1], live.mirror)
-    if live.packets % 15 == 0:
-        for win in bpy.context.window_manager.windows:
-            for area in win.screen.areas:
-                if area.type == "VIEW_3D":
-                    area.tag_redraw()
+        try:
+            if latest[0] == "mh":
+                _solver(gui).apply(gui, latest[2])
+            else:
+                apply_values(gui, latest[2], live.mirror)
+            rig = bpy.data.objects.get(live.rig) if live.rig else None
+            if rig is not None and latest[3] is not None:
+                if live.head_zero is None:
+                    live.head_zero = np.array(latest[3])
+                apply_head(rig, head_euler(latest[3], live.head_zero, live.mirror) if head_enabled()
+                           else (0.0, 0.0, 0.0))
+            # Evaluate now so Character DNA's handler deforms the head, then redraw:
+            # the handler's own edits don't send a redraw, so the viewport froze.
+            bpy.context.view_layer.update()
+            live.error = ""
+        except Exception as e:  # keep the stream alive; show the problem in the panel
+            live.error = str(e)
+        live.fps_count += 1
+    now = time.perf_counter()
+    if now - live.fps_t0 >= 1.0:
+        live.preview_fps, live.fps_count, live.fps_t0 = live.fps_count / (now - live.fps_t0), 0, now
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type in ("VIEW_3D", "DOPESHEET_EDITOR", "PROPERTIES"):
+                area.tag_redraw()
     return 1 / 60
 
 
@@ -394,7 +667,11 @@ class AUTEUR_OT_face_record(bpy.types.Operator):
         if not live.recording:
             start_record()
             return {"FINISHED"}
-        result = stop_record()
+        try:
+            result = stop_record()
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
         if result is None:
             self.report({"WARNING"}, "Nothing recorded — is the iPhone streaming?")
             return {"CANCELLED"}
@@ -403,11 +680,81 @@ class AUTEUR_OT_face_record(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def face_takes(gui):
+    """Recorded/imported face takes for this face board, oldest first."""
+    prefix = f"{gui.name}_FaceTake_"
+    return sorted((a for a in bpy.data.actions if a.name.startswith(prefix) and not performance.is_stylized(a)),
+                  key=lambda a: a.name)
+
+
+def use_take(gui, action, play=False):
+    """Put a take on the face board, fit the timeline to it, optionally play."""
+    if is_live():
+        stop_live()
+    if gui.animation_data is None:
+        gui.animation_data_create()
+    performance._assign(gui, action)
+    rig = head_rig(gui)
+    if rig is not None:  # the take's head turns ride along (or the head goes neutral)
+        head = bpy.data.actions.get(action.get(HEAD_TAKE_KEY, ""))
+        if rig.animation_data is None:
+            rig.animation_data_create()
+        if head is not None:
+            performance._assign(rig, head)
+        else:
+            rig.animation_data.action = None
+            reset_head(rig)
+    scene = bpy.context.scene
+    start, end = (int(round(v)) for v in action.frame_range)
+    scene.frame_start, scene.frame_end = start, end
+    scene.frame_set(start)
+    if play and bpy.context.screen and not bpy.context.screen.is_animation_playing:
+        bpy.ops.screen.animation_play()
+
+
+class AUTEUR_OT_face_take(bpy.types.Operator):
+    bl_idname = "auteur.face_take"
+    bl_label = "Play Take"
+    bl_description = "Put this take on the face board, fit the timeline to it and play"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: bpy.props.StringProperty()
+    play: bpy.props.BoolProperty(default=True)
+
+    def execute(self, context):
+        gui = bpy.data.objects.get(live.gui) if is_live() else context.active_object
+        action = bpy.data.actions.get(self.action)
+        if not is_face_board(gui) or action is None:
+            return {"CANCELLED"}
+        use_take(gui, action, self.play)
+        return {"FINISHED"}
+
+
 class AuteurFaceSettings(bpy.types.PropertyGroup):
     port: bpy.props.IntProperty(name="Port", default=DEFAULT_PORT, min=1024, max=65535,
                                 description="UDP port set as the target in Live Link Face")
-    mirror: bpy.props.BoolProperty(name="Mirror", default=False,
-                                   description="Swap left and right (if the face comes out mirrored)")
+    mirror: bpy.props.BoolProperty(
+        name="Mirror Me", default=False, update=lambda self, ctx: setattr(live, "mirror", self.mirror),
+        description="The character acts as your mirror image: your left smile and head turn come out on "
+                    "her right, like looking in a mirror")
+    head: bpy.props.BoolProperty(
+        name="Head from iPhone", default=True,
+        description="Turn the character's neck and head with the iPhone's head tracking. Turn off when "
+                    "the phone is head-mounted (it then turns with you) or the body capture drives the head")
+
+
+class AUTEUR_OT_face_center_head(bpy.types.Operator):
+    bl_idname = "auteur.face_center_head"
+    bl_label = "Center Head"
+    bl_description = "Look straight at your target, then click: that pose becomes the character's straight-ahead"
+
+    @classmethod
+    def poll(cls, context):
+        return is_live()
+
+    def execute(self, context):
+        recenter_head()
+        return {"FINISHED"}
 
 
 class AUTEUR_OT_import_face(bpy.types.Operator):
@@ -442,7 +789,8 @@ class AUTEUR_OT_import_face(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (AuteurFaceSettings, AUTEUR_OT_import_face, AUTEUR_OT_face_live, AUTEUR_OT_face_record)
+classes = (AuteurFaceSettings, AUTEUR_OT_import_face, AUTEUR_OT_face_live, AUTEUR_OT_face_record,
+           AUTEUR_OT_face_take, AUTEUR_OT_face_center_head)
 
 
 def register():

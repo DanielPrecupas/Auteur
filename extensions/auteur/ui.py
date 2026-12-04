@@ -66,7 +66,13 @@ class AUTEUR_PT_face(bpy.types.Panel):
         if face.is_live():
             box = layout.box()
             if face.receiving():
-                box.label(text=f"Receiving iPhone → {face.live.gui}", icon="CHECKMARK")
+                kind = {"mh": "MetaHuman", "arkit": "ARKit"}.get(face.live.mode, "?")
+                box.label(text=f"Receiving iPhone ({kind}) → {face.live.gui}", icon="CHECKMARK")
+                box.label(text=f"Live preview {face.live.preview_fps:.0f} fps")
+                if face.live.error:
+                    err = box.row()
+                    err.alert = True
+                    err.label(text=face.live.error, icon="ERROR")
             else:
                 box.label(text="Waiting for iPhone…", icon="TIME")
                 box.label(text=f"Live Link Face target: {face.local_ip()}  port {face.live.port}")
@@ -77,8 +83,18 @@ class AUTEUR_PT_face(bpy.types.Panel):
             row.operator("auteur.face_record", text="Stop & Save Take" if rec else "Record Face",
                          icon="SNAP_FACE" if rec else "REC")
             if rec:
-                box.label(text=f"Recording… {len(face.live.samples)} frames")
+                box.label(text=f"Recording… {len(face.live.samples) / 60:.1f} s")
+            box.prop(s, "mirror", toggle=True, icon="MOD_MIRROR")
+            if face.live.rig:
+                row = box.row(align=True)
+                row.prop(s, "head", toggle=True, icon="USER")
+                sub = row.row(align=True)
+                sub.active = s.head
+                sub.operator("auteur.face_center_head", text="Center", icon="PIVOT_CURSOR")
             box.operator("auteur.face_live", text="Stop Live", icon="CANCEL")
+            gui = bpy.data.objects.get(face.live.gui)
+            if gui is not None:
+                self.draw_takes(layout, gui)
             return
         if not face.is_face_board(context.active_object):
             layout.label(text="Select a MetaHuman face board", icon="INFO")
@@ -86,10 +102,29 @@ class AUTEUR_PT_face(bpy.types.Panel):
             return
         row = layout.row(align=True)
         row.prop(s, "port")
-        row.prop(s, "mirror", toggle=True)
+        row.prop(s, "mirror", toggle=True, icon="MOD_MIRROR")
+        layout.prop(s, "head", icon="USER")
         layout.operator("auteur.face_live", text="Go Live (iPhone)", icon="PLAY")
         layout.operator("auteur.import_face", icon="IMPORT")
-        layout.label(text="Then Stylize it under Performance")
+        self.draw_takes(layout, context.active_object)
+
+    @staticmethod
+    def draw_takes(layout, gui):
+        takes = face.face_takes(gui)
+        box = layout.box()
+        box.label(text=f"Takes ({len(takes)})" if takes else "No takes yet: Record Face", icon="ACTION")
+        current = gui.animation_data.action if gui.animation_data else None
+        raw_current = performance.raw_action(gui) if current else None
+        for take in takes:
+            start, end = take.frame_range
+            row = box.row(align=True)
+            row.alert = take == raw_current
+            row.label(text=f"{take.name.rsplit('_', 1)[-1]}   {int(end - start + 1)} fr",
+                      icon="PLAY" if take == raw_current else "BLANK1")
+            op = row.operator("auteur.face_take", text="", icon="PLAY")
+            op.action, op.play = take.name, True
+        if takes:
+            box.label(text="Stylize the playing take under Performance")
 
 
 class AUTEUR_PT_style(bpy.types.Panel):
