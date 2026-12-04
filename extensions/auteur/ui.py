@@ -1,6 +1,6 @@
 import bpy
 
-from . import face, performance, style
+from . import body, ditherlink, face, performance, shots, style
 
 
 class AUTEUR_PT_main(bpy.types.Panel):
@@ -127,6 +127,102 @@ class AUTEUR_PT_face(bpy.types.Panel):
             box.label(text="Stylize the playing take under Performance")
 
 
+class AUTEUR_PT_body(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auteur"
+    bl_label = "Body"
+    bl_parent_id = "AUTEUR_PT_main"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(context.scene.auteur_face, "mirror", text="Mirror Me (face + body)",
+                    toggle=True, icon="MOD_MIRROR")
+        rigs = body.scene_head_rigs()
+        attached = [r for r in rigs if r.parent is not None]
+        for r in attached:
+            layout.label(text=f"{r.name} on {r.parent.name} : {r.parent_bone}", icon="LINKED")
+        target = body.pick_body(context)
+        if not rigs:
+            layout.label(text="No Character DNA head in this scene", icon="INFO")
+        elif target is None:
+            layout.label(text="Select a rigged body (armature or mesh)", icon="INFO")
+        else:
+            layout.operator("auteur.attach_head", text=f"Put Head on {target.name}", icon="BONE_DATA")
+        if attached:
+            layout.operator("auteur.detach_head", icon="UNLINKED")
+
+
+class AUTEUR_PT_shots(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auteur"
+    bl_label = "Shots & Lights"
+    bl_parent_id = "AUTEUR_PT_main"
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        s = scene.auteur_shots
+        row = layout.row(align=True)
+        row.prop(s, "front", text="Faces")
+        row.prop(s, "ortho", text="Flat", toggle=True)
+        cams = shots.shot_cameras(scene)
+        layout.operator("auteur.shots_build", text="Refit Shots" if cams else "Build Shots", icon="OUTLINER_OB_CAMERA")
+        if not cams:
+            return
+        live = shots.AUTEUR_OT_shots_live.running
+        row = layout.row(align=True)
+        row.scale_y = 1.4
+        row.operator("auteur.shots_live", text="Stop Live Cuts (Esc)" if live else "Live Cuts (keys 1-0)",
+                     icon="PAUSE" if live else "REC", depress=live)
+        layout.prop(s, "record_cuts")
+
+        grid = layout.grid_flow(columns=2, even_columns=True, align=True)
+        for cam in cams:
+            key = cam["auteur_shot"]
+            op = grid.operator("auteur.shot_cut", text=f"{key}  {cam.name.split(' ', 2)[2]}",
+                               depress=scene.camera == cam)
+            op.key = key
+
+        layout.label(text="Lights (Shift + number)", icon="LIGHT")
+        grid = layout.grid_flow(columns=2, even_columns=True, align=True)
+        for i, (name, _setup) in enumerate(shots.LIGHT_SETUPS):
+            grid.operator("auteur.shot_light", text=f"{i}  {name}", depress=s.light == i).index = i
+        layout.operator("auteur.shots_clear", icon="TRASH")
+
+
+class AUTEUR_PT_ditherling(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auteur"
+    bl_label = "Ditherling Link"
+    bl_parent_id = "AUTEUR_PT_main"
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.auteur_link
+        on = ditherlink.live.active
+        row = layout.row(align=True)
+        row.scale_y = 1.4
+        row.operator("auteur.ditherling_live", text="Stop Live Link" if on else "Live Link to Ditherling",
+                     icon="PAUSE" if on else "LINKED", depress=on)
+        row.operator("auteur.open_ditherling", text="", icon="URL")
+        if on:
+            box = layout.box()
+            box.label(text=f"Writing {bpy.path.basename(ditherlink.live.path)}  ({ditherlink.live.writes} updates)",
+                      icon="IMAGE_DATA")
+            box.label(text="In Ditherling: Live link > pick it (path copied)", icon="INFO")
+            if ditherlink.live.error:
+                box.label(text=ditherlink.live.error, icon="ERROR")
+        col = layout.column(align=True)
+        col.prop(s, "live_path", text="")
+        col.prop(s, "interval")
+        col.prop(s, "mute_style")
+        layout.operator("auteur.render_for_ditherling", icon="RENDER_ANIMATION")
+
+
 class AUTEUR_PT_style(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -142,19 +238,34 @@ class AUTEUR_PT_style(bpy.types.Panel):
         st = context.scene.auteur_style
         node = style.group_node(context.scene)
         layout.operator("auteur.style_setup", icon="NODE_COMPOSITING")
+        layout.operator("auteur.pixel_glass", icon="MATSHADERBALL")
         if node is None:
             return
-        col = layout.column(align=True)
-        col.active = st.enabled
-        col.prop(st, "pixel_size")
-        col.prop(st, "levels")
+        body = layout.column()
+        body.active = st.enabled
+        col = body.column(align=True)
+        col.prop(st, "algo", text="")
         col.prop(st, "dither")
+        col.prop(st, "pixel_size")
+        col = body.column(align=True)
+        col.prop(st, "preset", text="", icon="COLOR")
         col.prop(st, "mono")
         if st.mono:
-            layout.template_color_ramp(node.node_tree.nodes["Palette"], "color_ramp", expand=True)
+            body.template_color_ramp(node.node_tree.nodes["Palette"], "color_ramp", expand=True)
+            body.label(text="Any order: darkest to lightest is automatic", icon="INFO")
+        else:
+            col.prop(st, "levels")
+        col = body.column(align=True)
+        col.prop(st, "tonemap", expand=True)
+        col.prop(st, "brightness", slider=True)
+        col.prop(st, "contrast", slider=True)
+        col.prop(st, "gamma")
+        col.prop(st, "invert", toggle=True)
+        body.prop(st, "solid_bg")
 
 
-classes = (AUTEUR_PT_main, AUTEUR_PT_performance, AUTEUR_PT_face, AUTEUR_PT_style)
+classes = (AUTEUR_PT_main, AUTEUR_PT_performance, AUTEUR_PT_face, AUTEUR_PT_body, AUTEUR_PT_shots,
+           AUTEUR_PT_style, AUTEUR_PT_ditherling)
 
 
 def register():

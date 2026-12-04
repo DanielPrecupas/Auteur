@@ -1,7 +1,7 @@
 """Auteur: director-first performance capture -> stylized film, inside Blender."""
-from . import face, performance, style, ui
+from . import body, ditherlink, face, performance, shots, style, ui
 
-_modules = (performance, face, style, ui)
+_modules = (performance, face, body, shots, style, ditherlink, ui)
 _registered = False
 
 

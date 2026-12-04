@@ -1,40 +1,185 @@
-"""Auteur Style: pixelate -> ordered (Bayer) dither -> posterize -> optional palette.
+"""Auteur Style: Ditherling, live in Blender's compositor.
 
-One compositor node group, live in the viewport compositor. The Bayer threshold
-image is generated at render resolution so dither cells line up with pixel blocks.
+Ported from Ditherling (github.com/DanielPrecupas/Ditherling): pixelate -> tone curve
+(brightness, contrast, gamma, invert) -> ordered dither (Bayer, halftone, lines, blue/white
+noise) -> either a tone ramp onto a palette (darkest to lightest) or per-channel RGB levels.
+
+Colors come out exact: the image is tone-mapped (AgX or plain sRGB) *before* quantizing, and the
+scene's view transform is set to Standard so nothing re-grades the palette afterwards.
+Error diffusion (Floyd-Steinberg, Atkinson...) is sequential per pixel, so it can't run in the
+live compositor; for that look, export frames and run them through Ditherling itself.
 """
 import bpy
 import numpy as np
 from bpy.app.handlers import persistent
 
 GROUP_NAME = "Auteur Style"
-BAYER_NAME = "Auteur Bayer"
+GROUP_VERSION = 3
+THRESHOLD_NAME = "Auteur Threshold"
 NODE_NAME = "Auteur Style"
 
-# Blender 5.0 reworked the compositor: the scene tree became a node group with a
-# Group Output, and Gamma/Math/Mix/ColorRamp became shared shader nodes.
+# Blender 5.0 reworked the compositor: the scene tree became a node group with a Group Output.
 NEW_COMPOSITOR = "compositing_node_group" in bpy.types.Scene.bl_rna.properties
 
+# ---------------------------------------------------------------------------
+# Ditherling data
+# ---------------------------------------------------------------------------
+# id, name, description (Ditherling's ordered + noise family; all stable frame to frame)
+ALGOS = (
+    ("bayer2", "Bayer 2×2", "Five tones between each palette step. Coarse and very retro"),
+    ("bayer4", "Bayer 4×4", "The crosshatch look of early computer graphics"),
+    ("bayer8", "Bayer 8×8", "Finer crosshatch. Stable frame to frame, suits animation"),
+    ("bayer16", "Bayer 16×16", "Almost smooth, still patterned up close"),
+    ("dot8", "Halftone dots 8×8", "Clustered dots on a 45° screen, like newspaper print"),
+    ("dot16", "Halftone dots 16×16", "Big pop-art dots on a 45° screen"),
+    ("lines", "Line screen", "Horizontal lines that thicken in the shadows, like an engraving"),
+    ("diag", "Diagonal lines", "Lines at 45° that thicken with darkness"),
+    ("blue", "Blue noise", "No visible pattern and no crawl between frames. Best for animation"),
+    ("white", "White noise", "Random thresholds. Grainy, analog, a bit dirty"),
+    ("threshold", "Threshold", "No dithering. Each pixel snaps to the nearest tone"),
+)
 
-def _gamma(nodes, value):
-    g = nodes.new("ShaderNodeGamma" if NEW_COMPOSITOR else "CompositorNodeGamma")
-    g.inputs["Gamma"].default_value = value
-    return g
+# id, name, colors (sRGB hex, any order: the ramp sorts them darkest to lightest) or RGB levels
+PRESETS = (
+    ("riso", "Riso blue on paper", ("#1d2f8f", "#f1ece2")),
+    ("riso3", "Riso blue + pink", ("#1d2f8f", "#ff4fa3", "#f1ece2")),
+    ("mono", "1-bit black & white", ("#000000", "#ffffff")),
+    ("g4", "Grays · 4", ("#000000", "#555555", "#aaaaaa", "#ffffff")),
+    ("g8", "Grays · 8", tuple("#" + f"{round(i * 255 / 7):02x}" * 3 for i in range(8))),
+    ("lcd", "Pea-green LCD", ("#0f380f", "#306230", "#8bac0f", "#9bbc0f")),
+    ("amber", "Amber CRT", ("#140b00", "#ffb000")),
+    ("phos", "Green phosphor", ("#03140a", "#3dff7a")),
+    ("news", "Newsprint", ("#26241f", "#e9e3d3")),
+    ("print", "Blueprint", ("#0b3d91", "#e8f0ff")),
+    ("sepia", "Sepia · 4", ("#2b1d0e", "#6b4a2b", "#b08a5a", "#efe0c4")),
+    ("sunset", "Sunset · 5", ("#2d1b4e", "#7b2d6b", "#e0565b", "#f6a65a", "#ffe8a3")),
+    ("blood", "Blood red", ("#0a0000", "#5c0a08", "#c8231b", "#ff6a4d")),
+    ("rgb8", "RGB · 8 (3-bit)", 2),
+    ("rgb27", "RGB · 27", 3),
+    ("web", "Web-safe · 216", 6),
+)
+PRESET = {p[0]: p for p in PRESETS}
 
 
-def _mix(nodes, blend):
-    """Returns (node, fac, a, b, out) for an RGB mix in either API."""
-    if NEW_COMPOSITOR:
-        m = nodes.new("ShaderNodeMix")
-        m.data_type, m.blend_type = "RGBA", blend
-        a, b = (next(s for s in m.inputs if s.name == n and s.type == "RGBA") for n in ("A", "B"))
-        out = next(s for s in m.outputs if s.type == "RGBA")
-        return m, m.inputs[0], a, b, out
-    m = nodes.new("CompositorNodeMixRGB")
-    m.blend_type = blend
-    return m, m.inputs[0], m.inputs[1], m.inputs[2], m.outputs[0]
+def srgb_to_linear(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
+def hex_to_linear(h):
+    h = h.lstrip("#")
+    return tuple(srgb_to_linear(int(h[i:i + 2], 16) / 255) for i in (0, 2, 4))
+
+
+def _luma_linear(c):
+    """Ditherling's luma, measured on sRGB values."""
+    s = [(1.055 * v ** (1 / 2.4) - 0.055) if v > 0.0031308 else v * 12.92 for v in c[:3]]
+    return 0.299 * s[0] + 0.587 * s[1] + 0.114 * s[2]
+
+
+# ---------------------------------------------------------------------------
+# Threshold maps (values 0..1), same constructions as Ditherling
+# ---------------------------------------------------------------------------
+def bayer(n):
+    m = np.zeros((1, 1), dtype=np.int64)
+    while m.shape[0] < n:
+        m = np.block([[4 * m, 4 * m + 2], [4 * m + 3, 4 * m + 1]])
+    return (m + 0.5) / (n * n)
+
+
+def rank_map(n, f):
+    u = (np.arange(n) + 0.5) / n
+    uu, vv = np.meshgrid(u, u)  # uu varies along x, vv along y
+    v = f(uu, vv) + bayer(n) * 1e-6
+    rank = np.empty(n * n)
+    rank[np.argsort(v.ravel(), kind="stable")] = np.arange(n * n)
+    return ((rank + 0.5) / (n * n)).reshape(n, n)
+
+
+def white_noise(n):
+    s, out = 0x9E3779B9, np.empty(n * n)
+    for i in range(n * n):
+        s ^= (s << 13) & 0xFFFFFFFF
+        s ^= s >> 17
+        s ^= (s << 5) & 0xFFFFFFFF
+        out[i] = s / 4294967296
+    return out.reshape(n, n)
+
+
+def blue_noise(n=64):
+    """Void-and-cluster (Ulichney 1993) with a toroidal gaussian energy, as in Ditherling."""
+    nn, sig = n * n, 1.9
+    d = np.minimum(np.arange(n), n - np.arange(n))
+    kernel = np.exp(-(d[:, None] ** 2 + d[None, :] ** 2) / (2 * sig * sig))
+    energy = np.zeros((n, n))
+    on = np.zeros((n, n), dtype=bool)
+
+    def add(p, s):
+        energy[...] += s * np.roll(kernel, divmod(p, n), axis=(0, 1))
+
+    def tight():
+        return int(np.argmax(np.where(on, energy, -np.inf)))
+
+    def voidest():
+        return int(np.argmin(np.where(on, np.inf, energy)))
+
+    seed, ones = 12345, 0
+    while ones < nn * 0.1:
+        seed = (seed * 1103515245 + 12345) & 0xFFFFFFFF
+        p = int(seed / 4294967296 * nn)
+        if not on.flat[p]:
+            on.flat[p] = True
+            add(p, 1)
+            ones += 1
+    for _ in range(nn):
+        c = tight()
+        on.flat[c] = False
+        add(c, -1)
+        v = voidest()
+        if v == c:
+            on.flat[c] = True
+            add(c, 1)
+            break
+        on.flat[v] = True
+        add(v, 1)
+    rank = np.zeros(nn)
+    proto_on, proto_e = on.copy(), energy.copy()
+    for r in range(ones - 1, -1, -1):
+        c = tight()
+        on.flat[c] = False
+        add(c, -1)
+        rank[c] = r
+    on[...], energy[...] = proto_on, proto_e
+    for r in range(ones, nn):
+        v = voidest()
+        on.flat[v] = True
+        add(v, 1)
+        rank[v] = r
+    return ((rank + 0.5) / nn).reshape(n, n)
+
+
+_MAPS = {
+    "bayer2": lambda: bayer(2), "bayer4": lambda: bayer(4), "bayer8": lambda: bayer(8),
+    "bayer16": lambda: bayer(16),
+    "dot8": lambda: rank_map(8, lambda u, v: np.cos(2 * np.pi * u) * np.cos(2 * np.pi * v)),
+    "dot16": lambda: rank_map(16, lambda u, v: np.cos(2 * np.pi * u) * np.cos(2 * np.pi * v)),
+    "lines": lambda: rank_map(8, lambda u, v: np.abs(v - 0.5)),
+    "diag": lambda: rank_map(8, lambda u, v: np.abs(((u + v) % 1) - 0.5)),
+    "blue": lambda: blue_noise(64),
+    "white": lambda: white_noise(256),
+    "threshold": lambda: np.full((1, 1), 0.5),
+}
+_map_cache = {}
+
+
+def threshold_map(algo):
+    if algo not in _map_cache:
+        _map_cache[algo] = _MAPS[algo]()
+    return _map_cache[algo]
+
+
+# ---------------------------------------------------------------------------
+# Compositor plumbing
+# ---------------------------------------------------------------------------
 def comp_tree(scene, create=False):
     if not NEW_COMPOSITOR:
         if create:
@@ -59,112 +204,195 @@ def _output_node(tree):
     return node
 
 
-BAYER4 = np.array([[0, 8, 2, 10],
-                   [12, 4, 14, 6],
-                   [3, 11, 1, 9],
-                   [15, 7, 13, 5]], dtype=np.float32)
-
-
 def render_size(scene):
     r = scene.render
     pct = r.resolution_percentage / 100.0
     return max(1, int(r.resolution_x * pct)), max(1, int(r.resolution_y * pct))
 
 
-def ensure_bayer(scene):
-    """Signed threshold image (-0.5..0.5) tiled in pixel_size blocks, at render size."""
+def ensure_threshold(scene):
+    """The dither pattern tiled in pixel_size blocks, at render size (cells line up with pixels)."""
     w, h = render_size(scene)
-    px = scene.auteur_style.pixel_size
-    img = bpy.data.images.get(BAYER_NAME)
-    if img is not None and tuple(img.size) == (w, h) and img.get("auteur_px") == px:
+    st = scene.auteur_style
+    px, algo = st.pixel_size, st.algo
+    img = bpy.data.images.get(THRESHOLD_NAME)
+    if (img is not None and tuple(img.size) == (w, h) and img.get("auteur_px") == px
+            and img.get("auteur_algo") == algo):
         return img
     if img is not None and tuple(img.size) != (w, h):
-        # Packed float images don't resize reliably with scale(): rebuild instead.
-        bpy.data.images.remove(img)
+        bpy.data.images.remove(img)  # packed float images don't resize reliably: rebuild
         img = None
     if img is None:
-        img = bpy.data.images.new(BAYER_NAME, w, h, alpha=False, float_buffer=True)
+        img = bpy.data.images.new(THRESHOLD_NAME, w, h, alpha=False, float_buffer=True)
     img.colorspace_settings.name = "Non-Color"
+    m = threshold_map(algo)
+    n = m.shape[0]
     ys, xs = np.mgrid[0:h, 0:w]
-    t = (BAYER4[(ys // px) % 4, (xs // px) % 4] + 0.5) / 16.0 - 0.5
+    t = m[(ys // px) % n, (xs // px) % n]  # same block grid as the Pixelate node
     rgba = np.empty((h, w, 4), dtype=np.float32)
     rgba[..., :3] = t[..., None]
     rgba[..., 3] = 1.0
     img.pixels.foreach_set(rgba.ravel())
     img.update()
     img.pack()
-    img["auteur_px"] = px
+    img["auteur_px"], img["auteur_algo"] = px, algo
     return img
+
+
+def _cs_names():
+    probe = bpy.types.CompositorNodeConvertColorSpace.bl_rna.properties["from_color_space"]
+    return {i.identifier for i in probe.enum_items}
+
+
+def _convert(nodes, src, dst):
+    node = nodes.new("CompositorNodeConvertColorSpace")
+    node.from_color_space, node.to_color_space = src, dst
+    return node
+
+
+def build_group(ng):
+    """(Re)build the Auteur Style node group in place, so existing links to it survive."""
+    ng.nodes.clear()
+    iface = ng.interface
+    iface.clear()
+    iface.new_socket("Image", in_out="INPUT", socket_type="NodeSocketColor")
+    params = (("Steps", 1.0), ("Strength", 1.0), ("Bright", 0.0), ("Contrast", 1.0), ("Gamma", 1.0),
+              ("Invert", 0.0), ("Palette", 1.0), ("AgX", 1.0))
+    for name, val in params:
+        iface.new_socket(name, in_out="INPUT", socket_type="NodeSocketFloat").default_value = val
+    iface.new_socket("Background", in_out="INPUT", socket_type="NodeSocketColor").default_value = (0, 0, 0, 1)
+    iface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    ng["auteur_version"] = GROUP_VERSION
+
+    n, link = ng.nodes, ng.links.new
+    gin, gout = n.new("NodeGroupInput"), n.new("NodeGroupOutput")
+    g = gin.outputs
+    col = [0]
+
+    def place(node, row=0):
+        node.location = (col[0] * 180, -row * 160)
+        col[0] += 1
+        return node
+
+    def math(op, a, b=None, c=None, clamp=False):
+        m = place(n.new("ShaderNodeMath"))
+        m.operation, m.use_clamp = op, clamp
+        for sock, v in zip(m.inputs, (a, b, c)):
+            if v is None:
+                continue
+            link(v, sock) if hasattr(v, "is_output") else setattr(sock, "default_value", v)
+        return m.outputs[0]
+
+    pix = place(n.new("CompositorNodePixelate"))
+    pix.name = "Pixelate"
+    link(g["Image"], pix.inputs["Color"])
+
+    # Tone-map to display values first (AgX or plain sRGB), so dithering happens on what you see.
+    names = _cs_names()
+    lin = "Linear Rec.709" if "Linear Rec.709" in names else "Linear"
+    srgb = "sRGB" if "sRGB" in names else next(iter(names))
+    agx = "AgX Base sRGB" if "AgX Base sRGB" in names else srgb
+    to_srgb, to_agx = place(_convert(n, lin, srgb)), place(_convert(n, lin, agx))
+    to_srgb.name, to_agx.name = "To sRGB", "To AgX"
+    link(pix.outputs["Color"], to_srgb.inputs["Image"])
+    link(pix.outputs["Color"], to_agx.inputs["Image"])
+    pick = place(n.new("ShaderNodeMix"))
+    pick.data_type = "RGBA"
+    pa, pb = (next(s for s in pick.inputs if s.name == k and s.type == "RGBA") for k in ("A", "B"))
+    link(g["AgX"], pick.inputs[0])
+    link(to_srgb.outputs["Image"], pa)
+    link(to_agx.outputs["Image"], pb)
+    sep = place(n.new("CompositorNodeSeparateColor"))
+    link(next(s for s in pick.outputs if s.type == "RGBA"), sep.inputs["Image"])
+
+    thr = place(n.new("CompositorNodeImage"), 2)
+    thr.name = "Threshold"
+    # Ditherling: q = round(v*steps + (t-0.5)*strength) = floor(v*steps + 0.5 + (t-0.5)*strength)
+    offset = math("MULTIPLY_ADD", math("SUBTRACT", thr.outputs["Image"], 0.5), g["Strength"], 0.5)
+    inv_a = math("MULTIPLY_ADD", g["Invert"], -2.0, 1.0)  # x*(1-2i) + i
+
+    def tone(x):
+        x = math("ADD", x, g["Bright"])
+        x = math("MULTIPLY_ADD", math("SUBTRACT", x, 0.5), g["Contrast"], 0.5, clamp=True)
+        x = math("POWER", x, g["Gamma"])
+        return math("MULTIPLY_ADD", x, inv_a, g["Invert"])
+
+    def quant(x):
+        q = math("FLOOR", math("MULTIPLY_ADD", x, g["Steps"], offset))
+        return math("MAXIMUM", math("MINIMUM", q, g["Steps"]), 0.0)
+
+    r, gg, b = (tone(sep.outputs[k]) for k in ("Red", "Green", "Blue"))
+
+    # Palette branch: luma -> tone ramp (palette sorted darkest to lightest, evenly spaced).
+    luma = math("MULTIPLY_ADD", r, 0.299, math("MULTIPLY_ADD", gg, 0.587, math("MULTIPLY", b, 0.114)))
+    fac = math("DIVIDE", math("ADD", quant(luma), 0.5), math("ADD", g["Steps"], 1.0))
+    ramp = place(n.new("ShaderNodeValToRGB"))
+    ramp.name = "Palette"
+    ramp.color_ramp.interpolation = "CONSTANT"
+    link(fac, ramp.inputs[0])
+
+    # RGB levels branch: each channel to `Steps`+1 levels, back to linear.
+    comb = place(n.new("CompositorNodeCombineColor"))
+    for ch, k in ((r, "Red"), (gg, "Green"), (b, "Blue")):
+        link(math("DIVIDE", quant(ch), g["Steps"]), comb.inputs[k])
+    back = place(_convert(n, srgb, lin))
+    link(comb.outputs["Image"], back.inputs["Image"])
+
+    out = place(n.new("ShaderNodeMix"))
+    out.data_type = "RGBA"
+    oa, ob = (next(s for s in out.inputs if s.name == k and s.type == "RGBA") for k in ("A", "B"))
+    link(g["Palette"], out.inputs[0])
+    link(back.outputs["Image"], oa)
+    link(ramp.outputs["Color"], ob)
+
+    # Where the render is transparent (Solid Background / Film Transparent): one flat palette color,
+    # hard-edged so no in-between colors appear.
+    alpha = place(n.new("CompositorNodeSeparateColor"), 1)
+    link(pix.outputs["Color"], alpha.inputs["Image"])
+    solid = place(n.new("ShaderNodeMix"))
+    solid.data_type = "RGBA"
+    sa, sb = (next(s for s in solid.inputs if s.name == k and s.type == "RGBA") for k in ("A", "B"))
+    link(math("GREATER_THAN", alpha.outputs["Alpha"], 0.5), solid.inputs[0])
+    link(g["Background"], sa)
+    link(next(s for s in out.outputs if s.type == "RGBA"), sb)
+    link(next(s for s in solid.outputs if s.type == "RGBA"), gout.inputs["Image"])
+    place(gout)
+    gin.location = (-220, 0)
+    return ng
 
 
 def ensure_group():
     ng = bpy.data.node_groups.get(GROUP_NAME)
-    if ng is not None:
+    if ng is not None and ng.get("auteur_version") == GROUP_VERSION:
         return ng
-    ng = bpy.data.node_groups.new(GROUP_NAME, "CompositorNodeTree")
-    iface = ng.interface
-    iface.new_socket("Image", in_out="INPUT", socket_type="NodeSocketColor")
-    for name, val, lo, hi in (("Levels", 4.0, 2.0, 32.0), ("Dither", 1.0, 0.0, 2.0), ("Mono", 0.0, 0.0, 1.0)):
-        s = iface.new_socket(name, in_out="INPUT", socket_type="NodeSocketFloat")
-        s.default_value, s.min_value, s.max_value = val, lo, hi
-    iface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
-
-    n, link = ng.nodes, ng.links.new
-    gin, gout = n.new("NodeGroupInput"), n.new("NodeGroupOutput")
-    pix = n.new("CompositorNodePixelate"); pix.name = "Pixelate"
-    # Quantize in perceptual (display-like) space, not linear light.
-    to_disp, to_lin = _gamma(n, 1 / 2.2), _gamma(n, 2.2)
-    bayer = n.new("CompositorNodeImage"); bayer.name = "Bayer"
-
-    def math(op, a, b):
-        m = n.new("ShaderNodeMath" if NEW_COMPOSITOR else "CompositorNodeMath"); m.operation = op
-        for sock, v in ((m.inputs[0], a), (m.inputs[1], b)):
-            link(v, sock) if hasattr(v, "is_output") else setattr(sock, "default_value", v)
-        return m.outputs[0]
-
-    # Blender's Posterize floors: floor(x*S)/S. Round-to-nearest with `Levels` levels
-    # = posterize(x + 0.5/S) with S = Levels-1. Dither adds ±0.5 step of Bayer threshold.
-    steps = math("SUBTRACT", gin.outputs["Levels"], 1.0)
-    amount = math("DIVIDE", gin.outputs["Dither"], steps)
-    half = math("DIVIDE", 0.5, steps)
-    add, add_fac, add_a, add_b, add_out = _mix(n, "ADD")
-    bias, bias_fac, bias_a, bias_b, bias_out = _mix(n, "ADD")
-    bias_b.default_value = (1, 1, 1, 1)
-    post = n.new("CompositorNodePosterize")
-    bw = n.new("CompositorNodeRGBToBW")
-    ramp = n.new("ShaderNodeValToRGB" if NEW_COMPOSITOR else "CompositorNodeValToRGB"); ramp.name = "Palette"
-    cr = ramp.color_ramp
-    cr.interpolation = "CONSTANT"
-    palette = ((0.0, (0.02, 0.02, 0.06)), (0.25, (0.12, 0.06, 0.2)), (0.5, (0.55, 0.25, 0.3)), (0.75, (0.95, 0.75, 0.55)))
-    cr.elements[0].position, cr.elements[0].color = palette[0][0], (*palette[0][1], 1)
-    cr.elements[1].position, cr.elements[1].color = palette[1][0], (*palette[1][1], 1)
-    for pos, col in palette[2:]:
-        cr.elements.new(pos).color = (*col, 1)
-    mono, mono_fac, mono_a, mono_b, mono_out = _mix(n, "MIX")
-
-    link(gin.outputs["Image"], pix.inputs["Color"])
-    link(amount, add_fac)
-    link(pix.outputs["Color"], to_disp.inputs[0])
-    link(to_disp.outputs[0], add_a)
-    link(bayer.outputs["Image"], add_b)
-    link(half, bias_fac)
-    link(add_out, bias_a)
-    link(bias_out, post.inputs["Image"])
-    link(steps, post.inputs["Steps"])
-    link(post.outputs["Image"], bw.inputs["Image"])
-    link(bw.outputs["Val"], ramp.inputs[0])
-    link(gin.outputs["Mono"], mono_fac)
-    link(post.outputs["Image"], mono_a)
-    link(ramp.outputs[0], mono_b)
-    link(mono_out, to_lin.inputs[0])
-    link(to_lin.outputs[0], gout.inputs["Image"])
-
-    for i, node in enumerate((gin, pix, to_disp, add, bias, post, bw, ramp, mono, to_lin, gout)):
-        node.location = (i * 220, 0)
-    bayer.location = (440, -260)
-    for i, sock in enumerate((steps, amount, half)):
-        sock.node.location = (440 + i * 180, 260)
+    old = ng.nodes.get("Palette") if ng is not None else None
+    keep = [tuple(e.color) for e in old.color_ramp.elements] if old is not None else None
+    if ng is None:
+        ng = bpy.data.node_groups.new(GROUP_NAME, "CompositorNodeTree")
+    build_group(ng)
+    set_palette(ng.nodes["Palette"].color_ramp, keep or PRESET["riso"][2])  # an upgrade keeps your palette
     return ng
+
+
+def set_palette(ramp, colors):
+    """Fill a ColorRamp with these colors, darkest first, evenly spaced (one slot per tone)."""
+    cols = sorted((hex_to_linear(c) if isinstance(c, str) else tuple(c[:3]) for c in colors), key=_luma_linear)
+    els = ramp.elements
+    while len(els) > 1:
+        els.remove(els[-1])
+    els[0].position, els[0].color = 0.0, (*cols[0], 1)
+    for i, c in enumerate(cols[1:], 1):
+        els.new(i / len(cols)).color = (*c, 1)
+
+
+def even_out(ramp):
+    """Ditherling's ramp ignores positions: keep the user's colors, sort by brightness, space evenly."""
+    cols = [tuple(e.color) for e in ramp.elements]
+    want = sorted(cols, key=_luma_linear)
+    spaced = all(abs(e.position - i / len(cols)) < 1e-4 for i, e in enumerate(ramp.elements))
+    if cols != want or not spaced:
+        set_palette(ramp, want)
+    return len(cols)
 
 
 def group_node(scene):
@@ -179,38 +407,77 @@ def sync(scene):
         return
     st = scene.auteur_style
     ng = node.node_tree
+    if ng.get("auteur_version") != GROUP_VERSION:
+        node.node_tree = ng = ensure_group()
+        _wire(comp_tree(scene), node)
     pix = ng.nodes["Pixelate"]
     if "Size" in pix.inputs:  # Blender 5.x: settings became sockets
         pix.inputs["Size"].default_value = st.pixel_size
     else:
         pix.pixel_size = st.pixel_size
-    ng.nodes["Bayer"].image = ensure_bayer(scene)
-    node.inputs["Levels"].default_value = st.levels
-    node.inputs["Dither"].default_value = st.dither
-    node.inputs["Mono"].default_value = 1.0 if st.mono else 0.0
+    ng.nodes["Threshold"].image = ensure_threshold(scene)
+    colors = even_out(ng.nodes["Palette"].color_ramp)
+    c = st.contrast
+    i = node.inputs
+    i["Steps"].default_value = (colors - 1) if st.mono else (st.levels - 1)
+    i["Strength"].default_value = st.dither
+    i["Bright"].default_value = st.brightness / 2
+    i["Contrast"].default_value = 1 / (1 - c * 0.98) if c >= 0 else 1 + c
+    i["Gamma"].default_value = 1 / st.gamma
+    i["Invert"].default_value = 1.0 if st.invert else 0.0
+    i["Palette"].default_value = 1.0 if st.mono else 0.0
+    i["AgX"].default_value = 1.0 if st.tonemap == "AGX" else 0.0
+    ramp = ng.nodes["Palette"].color_ramp
+    i["Background"].default_value = tuple(ramp.elements[0].color) if st.mono else (0, 0, 0, 1)
+    if st.solid_bg:
+        scene.render.film_transparent = True  # world still lights the scene, just isn't drawn
     node.mute = not st.enabled
 
 
 def setup(scene):
     """Insert the Auteur Style group between Render Layers and the compositor output."""
     scene.render.dither_intensity = 0.0  # Blender's output noise would smear crisp pixel art
+    scene.view_settings.view_transform = "Standard"  # palette colors come out exactly as picked
+    scene.view_settings.look = "None"
     tree = comp_tree(scene, create=True)
     nodes = tree.nodes
     node = nodes.get(NODE_NAME)
     if node is None:
-        rl = next((x for x in nodes if x.type == "R_LAYERS"), None) or nodes.new("CompositorNodeRLayers")
-        out = _output_node(tree)
         node = nodes.new("CompositorNodeGroup")
         node.name = node.label = NODE_NAME
-        node.node_tree = ensure_group()
+        rl = next((x for x in nodes if x.type == "R_LAYERS"), None) or nodes.new("CompositorNodeRLayers")
         node.location = (rl.location.x + 300, rl.location.y)
-        out.location = (node.location.x + 300, node.location.y)
-        dst = out.inputs[0]
-        src = dst.links[0].from_socket if dst.is_linked else rl.outputs["Image"]
-        tree.links.new(src, node.inputs["Image"])
-        tree.links.new(node.outputs["Image"], dst)
+    node.node_tree = ensure_group()
+    _wire(tree, node)
     sync(scene)
     return node
+
+
+def _wire(tree, node):
+    """Render Layers -> Auteur Style -> output; repairs links an in-place group rebuild dropped."""
+    nodes = tree.nodes
+    out = _output_node(tree)
+    if not node.inputs["Image"].is_linked:
+        rl = next((x for x in nodes if x.type == "R_LAYERS"), None) or nodes.new("CompositorNodeRLayers")
+        dst = out.inputs[0]
+        src = dst.links[0].from_socket if dst.is_linked and dst.links[0].from_node != node else rl.outputs["Image"]
+        tree.links.new(src, node.inputs["Image"])
+    if not node.outputs["Image"].is_linked:
+        out.location = (node.location.x + 300, node.location.y)
+        tree.links.new(node.outputs["Image"], out.inputs[0])
+
+
+def apply_preset(scene, preset_id):
+    p = PRESET[preset_id]
+    st = scene.auteur_style
+    if isinstance(p[2], int):
+        st["mono"], st["levels"] = False, p[2]
+    else:
+        st["mono"] = True
+        node = group_node(scene)
+        if node is not None:
+            set_palette(node.node_tree.nodes["Palette"].color_ramp, p[2])
+    sync(scene)
 
 
 @persistent
@@ -223,25 +490,53 @@ def _update(self, context):
     sync(context.scene)
 
 
+def _solid_update(self, context):
+    if not self.solid_bg:
+        context.scene.render.film_transparent = False
+    sync(context.scene)
+
+
+def _preset_update(self, context):
+    if self.preset != "CUSTOM":
+        apply_preset(context.scene, self.preset)
+
+
 class AuteurStyleSettings(bpy.types.PropertyGroup):
     enabled: bpy.props.BoolProperty(name="Enabled", default=True, update=_update)
     pixel_size: bpy.props.IntProperty(
         name="Pixel Size", description="Size of one art pixel in screen pixels", default=4, min=1, soft_max=16,
         update=_update)
-    levels: bpy.props.IntProperty(
-        name="Levels", description="Color steps per channel", default=4, min=2, max=32, update=_update)
-    dither: bpy.props.FloatProperty(
-        name="Dither", description="Ordered (Bayer) dither strength", default=1.0, min=0.0, max=2.0,
-        update=_update)
+    algo: bpy.props.EnumProperty(
+        name="Pattern", items=[(a, n, d) for a, n, d in ALGOS], default="bayer4", update=_update)
+    preset: bpy.props.EnumProperty(
+        name="Palette", items=[("CUSTOM", "Custom", "Edit the colors below")] + [(p[0], p[1], "") for p in PRESETS],
+        default="CUSTOM", update=_preset_update)
     mono: bpy.props.BoolProperty(
-        name="Palette", description="Map brightness to the palette ramp (edit colors below)", default=False,
+        name="Tone Ramp", default=True, update=_update,
+        description="Map brightness onto the palette, darkest to lightest (off: RGB levels per channel)")
+    levels: bpy.props.IntProperty(
+        name="Levels", description="RGB levels per channel (when Tone Ramp is off)", default=4, min=2, max=32,
         update=_update)
+    dither: bpy.props.FloatProperty(
+        name="Strength", description="How much dither pattern mixes into the tones", default=1.0, min=0.0,
+        max=2.0, subtype="FACTOR", update=_update)
+    brightness: bpy.props.FloatProperty(name="Brightness", default=0.0, min=-1.0, max=1.0, update=_update)
+    contrast: bpy.props.FloatProperty(name="Contrast", default=0.0, min=-1.0, max=1.0, update=_update)
+    gamma: bpy.props.FloatProperty(name="Gamma", default=1.0, min=0.2, max=3.0, update=_update)
+    invert: bpy.props.BoolProperty(name="Invert", default=False, update=_update)
+    solid_bg: bpy.props.BoolProperty(
+        name="Solid Background", default=True, update=_solid_update,
+        description="Fill the background with the palette's darkest color instead of dithering the sky/world")
+    tonemap: bpy.props.EnumProperty(
+        name="Tone Map", update=_update, default="AGX",
+        items=[("AGX", "AgX", "Soft highlight roll-off before dithering (Blender's default look)"),
+               ("SRGB", "sRGB", "Plain sRGB: punchier, highlights clip")])
 
 
 class AUTEUR_OT_style_setup(bpy.types.Operator):
     bl_idname = "auteur.style_setup"
     bl_label = "Add / Refresh Style"
-    bl_description = "Insert the Auteur Style stack in the compositor and show it live in the viewport"
+    bl_description = "Insert the Auteur Style (Ditherling) stack in the compositor and show it live in the viewport"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -252,7 +547,122 @@ class AUTEUR_OT_style_setup(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (AuteurStyleSettings, AUTEUR_OT_style_setup)
+# ---------------------------------------------------------------------------
+# Pixel Glass: see-through material that survives pixelation and dithering
+# ---------------------------------------------------------------------------
+# Real glass in EEVEE is stochastic (speckle that needs many samples); after pixelation it
+# turns to noise. This fakes glass like pixel artists draw it: a flat tint, a hard rim and two
+# hard highlight streaks, all with Blended transparency so it's clean at 1 sample.
+GLASS_NAME = "Auteur Pixel Glass"
+
+
+def _constant_ramp(nodes, stops):
+    """ColorRamp (Constant) with (position, value) stops; value 0 = black, 1 = white."""
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.interpolation = "CONSTANT"
+    els = ramp.color_ramp.elements
+    while len(els) > 1:
+        els.remove(els[-1])
+    els[0].position, els[0].color = stops[0][0], (stops[0][1],) * 3 + (1,)
+    for pos, v in stops[1:]:
+        els.new(pos).color = (v, v, v, 1)
+    return ramp
+
+
+def pixel_glass_material(tint=(0.55, 0.95, 0.8), rim=(0.85, 1.0, 0.95), name=GLASS_NAME):
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    if hasattr(mat, "use_nodes") and not mat.use_nodes:
+        mat.use_nodes = True
+    mat.surface_render_method = "BLENDED"
+    mat.use_backface_culling = True       # only the front wall: no doubled tint
+    mat.use_transparency_overlap = False  # no sorting flicker
+    if hasattr(mat, "use_transparent_shadow"):
+        mat.use_transparent_shadow = True
+    mat.diffuse_color = tint + (0.3,)
+    nt = mat.node_tree
+    nt.nodes.clear()
+    n, link = nt.nodes, nt.links.new
+
+    out = n.new("ShaderNodeOutputMaterial")
+    glass = n.new("ShaderNodeBsdfTransparent")
+    glass.inputs["Color"].default_value = tint + (1,)
+    shine = n.new("ShaderNodeEmission")
+    shine.inputs["Color"].default_value = rim + (1,)
+    mix = n.new("ShaderNodeMixShader")
+
+    # Rim: hard edge where the surface turns away from the camera.
+    facing = n.new("ShaderNodeLayerWeight")
+    facing.inputs["Blend"].default_value = 0.5
+    rim_ramp = _constant_ramp(n, [(0.0, 0.0), (0.6, 1.0)])  # outer ~8% of a cylinder: survives pixelation
+    link(facing.outputs["Facing"], rim_ramp.inputs["Fac"])
+
+    # Streaks: two vertical glints at fixed spots relative to the camera, so they never swim.
+    geo = n.new("ShaderNodeNewGeometry")
+    to_cam = n.new("ShaderNodeVectorTransform")
+    to_cam.vector_type, to_cam.convert_from, to_cam.convert_to = "NORMAL", "WORLD", "CAMERA"
+    sep = n.new("ShaderNodeSeparateXYZ")
+    remap = n.new("ShaderNodeMapRange")  # camera-space normal X: -1..1 -> 0..1
+    remap.inputs["From Min"].default_value = -1.0
+    streak_ramp = _constant_ramp(n, [(0.0, 0.0), (0.14, 1.0), (0.21, 0.0), (0.27, 1.0), (0.30, 0.0)])
+    link(geo.outputs["Normal"], to_cam.inputs["Vector"])
+    link(to_cam.outputs["Vector"], sep.inputs["Vector"])
+    link(sep.outputs["X"], remap.inputs["Value"])
+    link(remap.outputs["Result"], streak_ramp.inputs["Fac"])
+
+    both = n.new("ShaderNodeMath")
+    both.operation = "MAXIMUM"
+    link(rim_ramp.outputs["Color"], both.inputs[0])
+    link(streak_ramp.outputs["Color"], both.inputs[1])
+    link(both.outputs["Value"], mix.inputs["Fac"])
+    link(glass.outputs["BSDF"], mix.inputs[1])
+    link(shine.outputs["Emission"], mix.inputs[2])
+    link(mix.outputs["Shader"], out.inputs["Surface"])
+
+    for i, node in enumerate((facing, geo, to_cam, sep, remap, rim_ramp, streak_ramp, both, glass, shine, mix, out)):
+        node.location = (-1200 + 200 * (i % 6), 200 - 300 * (i // 6))
+    return mat
+
+
+def _apply_scale(obj):
+    """Bake object scale into the mesh so the glints don't stretch (single-user meshes only)."""
+    from mathutils import Matrix
+    if obj.data.users > 1 or tuple(obj.scale) == (1.0, 1.0, 1.0):
+        return
+    obj.data.transform(Matrix.Diagonal(tuple(obj.scale) + (1.0,)))
+    for child in obj.children:
+        child.matrix_parent_inverse = Matrix.Diagonal(tuple(obj.scale) + (1.0,)) @ child.matrix_parent_inverse
+    obj.scale = (1.0, 1.0, 1.0)
+
+
+class AUTEUR_OT_pixel_glass(bpy.types.Operator):
+    bl_idname = "auteur.pixel_glass"
+    bl_label = "Make Pixel Glass"
+    bl_description = ("Turn the selected meshes into see-through glass that stays clean when pixelated: "
+                      "flat tint, hard rim, two highlight streaks")
+    bl_options = {"REGISTER", "UNDO"}
+
+    tint: bpy.props.FloatVectorProperty(name="Tint", subtype="COLOR", size=3, min=0, max=1,
+                                        default=(0.55, 0.95, 0.8))
+    rim: bpy.props.FloatVectorProperty(name="Rim / Glint", subtype="COLOR", size=3, min=0, max=1,
+                                       default=(0.85, 1.0, 0.95))
+
+    @classmethod
+    def poll(cls, context):
+        return any(o.type == "MESH" for o in context.selected_objects)
+
+    def execute(self, context):
+        mat = pixel_glass_material(tuple(self.tint), tuple(self.rim))
+        meshes = [o for o in context.selected_objects if o.type == "MESH"]
+        for o in meshes:
+            _apply_scale(o)
+            o.data.materials.clear()
+            o.data.materials.append(mat)
+            o.visible_shadow = False  # glass shouldn't darken whatever is inside
+        self.report({"INFO"}, f"Pixel Glass on {', '.join(o.name for o in meshes)}")
+        return {"FINISHED"}
+
+
+classes = (AuteurStyleSettings, AUTEUR_OT_style_setup, AUTEUR_OT_pixel_glass)
 
 
 def register():
