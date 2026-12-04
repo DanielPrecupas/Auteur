@@ -162,12 +162,12 @@ def is_stylized(action):
     return action is not None and action.get(RAW_KEY) is not None
 
 
-def new_take(obj):
+def new_take(obj, label="Take"):
     """Assign a fresh, empty, protected action so the next recording lands in its own take."""
     n = 1
-    while bpy.data.actions.get(f"{obj.name}_Take_{n:02d}"):
+    while bpy.data.actions.get(f"{obj.name}_{label}_{n:02d}"):
         n += 1
-    act = bpy.data.actions.new(f"{obj.name}_Take_{n:02d}")
+    act = bpy.data.actions.new(f"{obj.name}_{label}_{n:02d}")
     act.use_fake_user = True
     if obj.animation_data is None:
         obj.animation_data_create()

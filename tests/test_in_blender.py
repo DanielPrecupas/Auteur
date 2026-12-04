@@ -238,6 +238,12 @@ def test_live_link_face_csv_drives_face_board():
     take, n, keyed = face.import_take(obj, path)
     assert n == 48, n  # 119/60 s at 24 fps
     assert "FaceTake" in take.name and take.use_fake_user
+    take2, _, _ = face.import_take(obj, path)
+    assert take2.name == "Board_FaceTake_02", take2.name  # numbered, no .001
+    assert [a.name for a in face.face_takes(obj)] == ["Board_FaceTake_01", "Board_FaceTake_02"]
+    face.use_take(obj, take)
+    assert obj.animation_data.action == take and bpy.context.scene.frame_end == 48
+    obj.animation_data.action = take
     assert obj.animation_data.action == take
     assert "CTRL_R_mouth_cornerPull" not in keyed  # missing controls are skipped
     assert abs(board_value(obj, "C_jaw", "y", 1)) < 1e-4
@@ -304,6 +310,200 @@ def test_live_stream_poses_and_records_take():
         face.stop_live()
     assert not face.is_live()
     assert obj.animation_data.action.name == take.name  # take restored after live
+
+
+def mh_packet(raw, frame=0, fps=60, head=(0.0, 0.0, 0.0)):
+    """Live Link Face MetaHuman-mode packet (layout captured from the iPhone app).
+
+    ``head`` = stream (yaw, roll, pitch) degrees (looking up = negative pitch), followed by a dummy head position.
+    """
+    import struct
+    vals = [int(round(min(1, max(0, raw.get(n, 0.0))) * 65535)) for n in face.MH_STREAM_ORDER]
+    dev = b"88294BA2-4383-49B2-B881-F32EEF0752E1"
+    return (struct.pack("<HH", 1, len(dev)) + dev + struct.pack("<ifii", frame, 0.5, fps, 1)
+            + struct.pack("<H", len(vals)) + struct.pack(f"<{len(vals)}H", *vals)
+            + struct.pack("<6f", *head, -20.0, -70.0, 5.0))
+
+
+class FakeRigLogic:
+    """Stands in for Character DNA's RigLogic: a few raw controls map 1:1 to GUI controls."""
+    GUI = ["CTRL_C_jaw.ty", "CTRL_L_eye_blink.ty", "CTRL_L_mouth_cornerPull.ty"]
+    RAW_TO_GUI = {"jawOpen": 0, "eyeBlinkL": 1, "noseWrinkleUpperL": 2}
+
+    def __init__(self, board):
+        self.face_board, self.head_initialized = board, True
+        self.raw_names = ["CTRL_expressions." + n for n in face.MH_STREAM_ORDER] + ["CTRL_expressions.tongueThin"]
+        self.raw, self.gui = [0.0] * len(self.raw_names), [0.0] * len(self.GUI)
+        self.head_instance = self.head_manager = self.head_dna_reader = self
+
+    # reader
+    def getRawControlCount(self): return len(self.raw_names)
+    def getRawControlName(self, i): return self.raw_names[i]
+    def getGUIControlCount(self): return len(self.GUI)
+    def getGUIControlName(self, i): return self.GUI[i]
+    # instance / manager
+    def setRawControl(self, i, v): self.raw[i] = v
+    def getGUIControlValues(self): return list(self.gui)
+
+    def mapRawToGUIControls(self, _inst):
+        for name, g in self.RAW_TO_GUI.items():
+            self.gui[g] = self.raw[self.raw_names.index("CTRL_expressions." + name)]
+    # No apply_gui_controls_to_face_board: Auteur must pose the board itself (the real one
+    # re-syncs the instance from the board first and writes the old pose back).
+
+
+def test_mh_packet_parses():
+    kind, t, raw, head = face.parse_packet(mh_packet({"jawOpen": 0.5, "eyeBlinkR": 1.0}, frame=120,
+                                                     head=(10.0, -5.0, 2.5)))
+    assert kind == "mh" and abs(t - (120.5 / 60)) < 1e-6
+    assert list(head) == [10.0, -5.0, 2.5], head
+    assert abs(raw[face.MH_STREAM_ORDER.index("jawOpen")] - 0.5) < 1e-4
+    assert raw[face.MH_STREAM_ORDER.index("eyeBlinkR")] == 1.0
+    assert face.parse_packet(llf_packet({"JawOpen": 0.2}))[0] == "arkit"  # classic stream still works
+
+
+def test_mh_stream_drives_rig_and_records_take():
+    import socket
+    obj = make_face_board()
+    fake = FakeRigLogic(obj)
+    original = face.cdna_instance
+    face.cdna_instance = lambda gui: fake if gui == obj else None
+    face.start_live(obj, port=0)
+    try:
+        port = face.live.sock.getsockname()[1]
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx.sendto(mh_packet({"jawOpen": 0.6, "noseWrinkleUpperL": 1.0}), ("127.0.0.1", port))
+        time.sleep(0.05)
+        face.tick()
+        assert face.live.mode == "mh" and not face.live.error, face.live.error
+        assert abs(obj.pose.bones["CTRL_C_jaw"].location.y - 0.6) < 1e-3
+        assert obj.pose.bones["CTRL_L_mouth_cornerPull"].location.y == 0.0  # pinned channel ignored
+        face.start_record()
+        for i in range(60):
+            tx.sendto(mh_packet({"jawOpen": i / 59, "eyeBlinkL": 1.0 if i > 30 else 0.0}, frame=2000 + i),
+                      ("127.0.0.1", port))
+        time.sleep(0.05)
+        face.tick()
+        take, n, keyed = face.stop_record()
+        tx.close()
+        assert n == 24 and "CTRL_C_jaw" in keyed and "CTRL_L_eye_blink" in keyed, (n, keyed)
+        obj.animation_data.action = take
+        assert abs(board_value(obj, "C_jaw", "y", 1)) < 1e-3
+        assert abs(board_value(obj, "C_jaw", "y", 24) - (23 / 24) / (59 / 60)) < 0.01
+        assert board_value(obj, "L_eye_blink", "y", 2) < 0.01 and board_value(obj, "L_eye_blink", "y", 22) > 0.99
+    finally:
+        face.stop_live()
+        face.cdna_instance = original
+
+
+def test_mirror_me_swaps_face_and_head():
+    import socket
+    assert all(face.mh_mirror_name(face.mh_mirror_name(n)) == n and face.mh_mirror_name(n) in face.MH_STREAM_ORDER
+               for n in face.MH_STREAM_ORDER)
+    assert face.mh_mirror_name("eyeLookLeftL") == "eyeLookRightR"
+    assert face.mh_mirror_name("mouthLipsStickyLPh2") == "mouthLipsStickyRPh2"
+    obj = make_face_board()
+    rig = make_neck_rig()
+    fake = FakeRigLogic(obj)
+    fake.head_rig = rig
+    original = face.cdna_instance
+    face.cdna_instance = lambda gui: fake if gui == obj else None
+    face.start_live(obj, port=0, mirror=True)
+    try:
+        port = face.live.sock.getsockname()[1]
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx.sendto(mh_packet({}), ("127.0.0.1", port))
+        time.sleep(0.05)
+        face.tick()
+        tx.sendto(mh_packet({"eyeBlinkR": 1.0}, head=(-30.0, 0.0, 0.0)), ("127.0.0.1", port))  # you: right blink, turn right
+        time.sleep(0.05)
+        face.tick()
+        tx.close()
+        assert not face.live.error, face.live.error
+        assert obj.pose.bones["CTRL_L_eye_blink"].location.y > 0.99  # mirror: she blinks her left
+        assert head_forward(rig).x > 0.45  # and turns to her left (+X)
+    finally:
+        face.stop_live()
+        face.cdna_instance = original
+
+
+def make_neck_rig():
+    """Neck/head chain like a MetaHuman's (character faces -Y), with a tilted rest roll."""
+    import math
+    arm = bpy.data.armatures.new("HeadRig")
+    obj = bpy.data.objects.new("HeadRig", arm)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    parent = None
+    for name, z0, z1 in (("neck_01", 1.33, 1.38), ("neck_02", 1.38, 1.43), ("head", 1.43, 1.6)):
+        b = arm.edit_bones.new(name)
+        b.head, b.tail, b.roll, b.parent = (0, 0, z0), (0, 0, z1), math.radians(37), parent
+        parent = b
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return obj
+
+
+def head_forward(rig):
+    """Where the head's rest-forward (-Y) points after posing, in armature space."""
+    from mathutils import Vector
+    bpy.context.view_layer.update()
+    pb = rig.pose.bones["head"]
+    turn = pb.matrix.to_3x3() @ pb.bone.matrix_local.to_3x3().inverted()
+    return turn @ Vector((0, -1, 0))
+
+
+def test_head_rotation_live_and_recorded():
+    import socket
+    obj = make_face_board()
+    rig = make_neck_rig()
+    fake = FakeRigLogic(obj)
+    fake.head_rig = rig
+    original = face.cdna_instance
+    face.cdna_instance = lambda gui: fake if gui == obj else None
+    bpy.context.scene.auteur_face.head = True
+    face.start_live(obj, port=0)
+    try:
+        port = face.live.sock.getsockname()[1]
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rest = (5.0, -1.0, -21.0)  # phone below/aside: not zero when looking ahead
+        tx.sendto(mh_packet({}, head=rest), ("127.0.0.1", port))
+        time.sleep(0.05)
+        face.tick()  # first pose = straight ahead
+        assert head_forward(rig).y < -0.999, head_forward(rig)
+        tx.sendto(mh_packet({}, head=(rest[0], rest[1], rest[2] - 30)), ("127.0.0.1", port))  # look up
+        time.sleep(0.05)
+        face.tick()
+        f = head_forward(rig)
+        assert f.z > 0.45 and abs(f.x) < 1e-3, f
+        tx.sendto(mh_packet({}, head=(rest[0] - 30, rest[1], rest[2])), ("127.0.0.1", port))  # turn right (yaw: left is +)
+        time.sleep(0.05)
+        face.tick()
+        f = head_forward(rig)
+        assert f.x < -0.45 and abs(f.z) < 1e-3, f  # character's right is -X
+        face.start_record()
+        for i in range(60):
+            tx.sendto(mh_packet({"jawOpen": 0.5}, frame=3000 + i, head=(rest[0], rest[1], rest[2] - 30 * i / 59)),
+                      ("127.0.0.1", port))
+        time.sleep(0.05)
+        face.tick()
+        take, n, keyed = face.stop_record()
+        tx.close()
+        head_take = bpy.data.actions.get(take.get(face.HEAD_TAKE_KEY, ""))
+        assert head_take is not None and head_take.use_fake_user, take.keys()
+    finally:
+        face.stop_live()
+        face.cdna_instance = original
+    face.cdna_instance = lambda gui: fake if gui == obj else None
+    try:
+        face.use_take(obj, take)
+        assert rig.animation_data.action == head_take
+        bpy.context.scene.frame_set(int(take.frame_range[0]))
+        assert head_forward(rig).y < -0.99  # starts looking ahead
+        bpy.context.scene.frame_set(int(take.frame_range[1]))
+        assert head_forward(rig).z > 0.45  # ends looking up
+    finally:
+        face.cdna_instance = original
 
 
 def test_bad_csv_is_rejected():
