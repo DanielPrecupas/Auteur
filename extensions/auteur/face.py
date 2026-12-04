@@ -272,6 +272,19 @@ def head_rig(gui):
     return getattr(inst, "head_rig", None) if inst is not None else None
 
 
+def _attach_head(gui):
+    """Find the head rig for live head turns. Retried while live: Character DNA may be
+    enabled (or its rig set up) after Start Live."""
+    rig = head_rig(gui)
+    if rig is None:
+        return None
+    live.rig = rig.name
+    if rig.animation_data and rig.animation_data.action:
+        live.rig_saved_action = rig.animation_data.action.name
+        rig.animation_data.action = None  # a head take would fight the live turns
+    return rig
+
+
 def reset_head(rig):
     for name, _ in HEAD_CHAIN:
         pb = rig.pose.bones.get(name)
@@ -513,11 +526,8 @@ def start_live(gui, port=DEFAULT_PORT, mirror=False):
     live.saved_action = ad.action.name if ad and ad.action else None
     if ad:
         ad.action = None  # a playing take would fight the live pose
-    rig = head_rig(gui)
-    live.rig, live.head_zero, live.rig_saved_action = (rig.name if rig else ""), None, None
-    if rig is not None and rig.animation_data and rig.animation_data.action:
-        live.rig_saved_action = rig.animation_data.action.name
-        rig.animation_data.action = None
+    live.rig, live.head_zero, live.rig_saved_action = "", None, None
+    _attach_head(gui)
     _pause_lineart()
     if not bpy.app.timers.is_registered(tick):
         bpy.app.timers.register(tick, first_interval=0.0)
@@ -630,7 +640,7 @@ def tick():
                 _solver(gui).apply(gui, latest[2])
             else:
                 apply_values(gui, latest[2], live.mirror)
-            rig = bpy.data.objects.get(live.rig) if live.rig else None
+            rig = bpy.data.objects.get(live.rig) if live.rig else _attach_head(gui)
             if rig is not None and latest[3] is not None:
                 if live.head_zero is None:
                     live.head_zero = np.array(latest[3])
