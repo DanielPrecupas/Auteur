@@ -149,12 +149,10 @@ def stylize(obj):
             kp.interpolation = "BEZIER"
             kp.handle_left_type = kp.handle_right_type = "AUTO_CLAMPED"
         for m in [m for m in fc.modifiers if m.type == "STEPPED"]:
-            fc.modifiers.remove(m)
-        if s.step > 1:
-            m = fc.modifiers.new("STEPPED")
-            m.frame_step = s.step
-            m.frame_offset = start
+            fc.modifiers.remove(m)  # stepping is scene-wide now (Animate On), not baked per take
         fc.update()
+    from . import stepping
+    stepping.apply(bpy.context.scene)  # the new stylized take plays on the scene's cadence
     return new
 
 
@@ -205,8 +203,6 @@ class AuteurPerfSettings(bpy.types.PropertyGroup):
         name="Pose Spacing", description="Minimum frames between key poses", default=8, min=2, soft_max=30)
     hold: bpy.props.IntProperty(
         name="Hold", description="Frames to hold each key pose before moving on", default=2, min=0, soft_max=12)
-    step: bpy.props.IntProperty(
-        name="On", description="Animate on 1s, 2s, 3s... (Stepped F-Modifier)", default=2, min=1, max=6)
 
 
 def _anim_obj(context):

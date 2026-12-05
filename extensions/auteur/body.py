@@ -275,7 +275,58 @@ def _retry_install():
     return None if install_posecap_mirror() or _tries[0] > 60 else 2.0
 
 
-classes = (AUTEUR_OT_attach_head, AUTEUR_OT_detach_head)
+def prop_bone(rig, where):
+    """Bone a prop rides on: the head itself, or the chest (doesn't turn when the head turns)."""
+    head = next((b for b in rig.data.bones if b.name.lower() == "head"), None)
+    if head is None:
+        return None
+    if where == "HEAD":
+        return head
+    bone = head.parent
+    while bone is not None and "spine" not in bone.name.lower():
+        bone = bone.parent
+    return bone or head.parent or head
+
+
+def stick_to(obj, rig, bone):
+    """Parent ``obj`` to ``bone`` of ``rig`` without moving it."""
+    world = obj.matrix_world.copy()
+    obj.parent, obj.parent_type, obj.parent_bone = rig, "BONE", bone.name
+    obj.matrix_parent_inverse.identity()
+    obj.matrix_world = world
+
+
+class AUTEUR_OT_stick_to(bpy.types.Operator):
+    """Make the selected props (hat, glasses, poncho...) move with the performer's head or chest"""
+
+    bl_idname = "auteur.stick_to"
+    bl_label = "Stick to Head"
+    bl_options = {"REGISTER", "UNDO"}
+
+    where: bpy.props.EnumProperty(items=[("HEAD", "Head", "Turns with the head"),
+                                         ("CHEST", "Chest", "Follows the body, not the head turning")])
+
+    def execute(self, context):
+        rigs = scene_head_rigs()
+        if not rigs:
+            self.report({"ERROR"}, "No Character DNA head in this scene")
+            return {"CANCELLED"}
+        rig = rigs[0]
+        bone = prop_bone(rig, self.where)
+        skip = set(rigs) | {o for o in bpy.data.objects
+                            if any(m.type == "ARMATURE" and m.object in rigs for m in getattr(o, "modifiers", ()))}
+        props = [o for o in context.selected_objects if o not in skip and not face.is_face_board(o)]
+        if bone is None or not props:
+            self.report({"ERROR"}, "Select the props to stick (not the head or its rig)")
+            return {"CANCELLED"}
+        context.view_layer.update()
+        for obj in props:
+            stick_to(obj, rig, bone)
+        self.report({"INFO"}, f"{len(props)} on {rig.name} : {bone.name}")
+        return {"FINISHED"}
+
+
+classes = (AUTEUR_OT_attach_head, AUTEUR_OT_detach_head, AUTEUR_OT_stick_to)
 
 
 def register():

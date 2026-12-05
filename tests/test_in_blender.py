@@ -58,7 +58,7 @@ QUAT = 'pose.bones["arm"].rotation_quaternion'
 
 def settings(obj, **kw):
     s = obj.auteur_perf
-    s.smooth, s.exaggerate, s.pose_to_pose, s.step = 0.0, 1.0, False, 1
+    s.smooth, s.exaggerate, s.pose_to_pose = 0.0, 1.0, False
     for k, v in kw.items():
         setattr(s, k, v)
     return s
@@ -68,7 +68,7 @@ def test_raw_untouched_and_reapply_idempotent():
     obj = make_rig()
     raw = obj.animation_data.action
     before = curve(obj, LOC, 0)
-    settings(obj, smooth=2.0, exaggerate=1.3, step=2)
+    settings(obj, smooth=2.0, exaggerate=1.3)
     performance.stylize(obj)
     first = curve(obj, LOC, 0)
     performance.stylize(obj)
@@ -101,12 +101,44 @@ def test_exaggerate_scales_motion_and_keeps_quats_unit():
     assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-4)
 
 
-def test_step_uses_stepped_modifier():
+def test_animate_on_twos_holds_poses_everywhere_and_comes_back():
+    from auteur import stepping
     obj = make_rig()
-    settings(obj, step=3)
-    performance.stylize(obj)
+    scene = bpy.context.scene
+    cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+    scene.collection.objects.link(cam)
+    cam.keyframe_insert("location", frame=1)
+    cam.location.x = 5
+    cam.keyframe_insert("location", frame=FRAMES)
+    full = curve(obj, LOC, 0)
+    scene.auteur_step.on = "3"
     fcs = list(performance.action_fcurves(obj, obj.animation_data.action))
-    assert fcs and all(any(m.type == "STEPPED" and m.frame_step == 3 for m in fc.modifiers) for fc in fcs)
+    assert fcs and all(sum(m.name == stepping.MOD_NAME and m.frame_step == 3 for m in fc.modifiers) == 1
+                       for fc in fcs)
+    held = curve(obj, LOC, 0)
+    assert np.allclose(held[0:3], held[0]) and np.allclose(held[3:6], held[3])  # each pose held 3 frames
+    assert np.allclose(held[::3], full[::3])  # ...and they are the real poses
+    scene.frame_set(1)
+    x1 = cam.matrix_world.translation.x
+    scene.frame_set(2)
+    assert cam.matrix_world.translation.x > x1  # the camera still glides
+    scene.auteur_step.cameras = True
+    scene.frame_set(1)
+    scene.frame_set(2)
+    assert cam.matrix_world.translation.x == x1  # unless asked
+    stepping.apply(scene)  # idempotent: still one modifier per curve
+    assert all(sum(m.type == "STEPPED" for m in fc.modifiers) == 1 for fc in fcs)
+    performance.stylize(obj)  # a stylized take picks up the cadence too
+    styl = list(performance.action_fcurves(obj, obj.animation_data.action))
+    assert all(any(m.name == stepping.MOD_NAME and m.frame_step == 3 for m in fc.modifiers) for fc in styl)
+    scene.auteur_step.on = "1"
+    assert np.allclose(curve(obj, LOC, 0), curve(obj, LOC, 0)) and not any(
+        m.type == "STEPPED" for fc in styl for m in fc.modifiers)
+
+    # Live mocap: on 2s, a pose shows only when a new 2-frame slot starts.
+    scene.auteur_step.on = "2"
+    stepping._live.slot = -1
+    assert stepping.hold_live(scene) is False and stepping.hold_live(scene) is True
 
 
 def test_pose_to_pose_reduces_keys_and_holds():
@@ -122,7 +154,7 @@ def test_pose_to_pose_reduces_keys_and_holds():
 
 def test_new_take_gives_fresh_protected_action():
     obj = make_rig()
-    settings(obj, step=2)
+    settings(obj)
     performance.stylize(obj)
     assert performance.is_stylized(obj.animation_data.action)
     take = performance.new_take(obj)
@@ -155,7 +187,8 @@ def test_style_stack_posterizes_and_pixelates():
     group = style.group_node(scene)
     assert group is not None
     img = bpy.data.images[style.THRESHOLD_NAME]
-    assert tuple(img.size) == (64, 48)
+    n = style.threshold_map(st.algo).shape[0]
+    assert tuple(img.size) == (n, n)  # one tile, repeated by the group at any size
     path = os.path.join(tempfile.mkdtemp(), "out.png")
     scene.render.filepath = path
     scene.render.image_settings.file_format = "PNG"
@@ -196,11 +229,42 @@ def test_style_stack_posterizes_and_pixelates():
     st.algo = "dot8"
     assert bpy.data.images[style.THRESHOLD_NAME]["auteur_algo"] == "dot8"
 
-    # resolution change must rebuild the dither image (was a crash in render_pre)
-    scene.render.resolution_x, scene.render.resolution_y = 32, 24
-    style.sync(scene)
-    assert tuple(bpy.data.images[style.THRESHOLD_NAME].size) == (32, 24)
     assert style.group_node(scene).node_tree.nodes["Threshold"].image == bpy.data.images[style.THRESHOLD_NAME]
+
+    # The pattern covers every pixel, exactly Ditherling's rule: 2 levels -> on where v + t >= 1.
+    st.algo, st.preset, st.mono, st.levels, st.pixel_size = "bayer4", "CUSTOM", False, 2, 1
+    st.tonemap, st.brightness, st.contrast, st.gamma, st.dither, st.solid_bg = "SRGB", 0.0, 0.0, 1.0, 1.0, False
+    scene.render.film_transparent = False
+    st.enabled = False
+    src = render()
+    st.enabled = True
+    out = render()
+    m = style.threshold_map("bayer4")
+    ys, xs = np.mgrid[0:48, 0:64]
+    t = m[ys % 4, xs % 4][..., None]
+    want = (src + t >= 1.0).astype(float)
+    wrong = np.abs(out - want) > 0.5
+    assert wrong.mean() < 0.02, f"{wrong.mean():.3f} of pixels off the pattern"
+    assert wrong[:, :8].mean() < 0.02 and wrong[:, -8:].mean() < 0.02  # edges too, not just the middle
+
+    # Composited bigger than the render (the viewport: screen pixels), blocks stay render pixels:
+    # twice the size here means 2x2 blocks, so the viewport shows what the render will.
+    scene.render.resolution_x, scene.render.resolution_y = 128, 96
+    style.sync(scene)
+    group = style.group_node(scene)
+    group.inputs["Render Width"].default_value = 64  # as if this were a 2x viewport of a 64 px render
+    bpy.app.handlers.render_pre.remove(style._refresh_before_render)  # it would put 128 back
+    try:
+        bpy.ops.render.render(write_still=True)
+    finally:
+        bpy.app.handlers.render_pre.append(style._refresh_before_render)
+    out = bpy.data.images.load(path, check_existing=False)
+    big = np.array(out.pixels[:]).reshape(96, 128, 4)[..., :3]
+    bpy.data.images.remove(out)
+    blocks = big.reshape(48, 2, 64, 2, 3)
+    assert np.allclose(blocks, blocks[:, :1, :, :1], atol=1e-3), "viewport blocks should be 2x2"
+    style.sync(scene)
+    assert group.inputs["Render Width"].default_value == 128
 
 
 LLF_HEADER = ("Timecode,BlendShapeCount,EyeBlinkLeft,EyeLookDownLeft,EyeLookInLeft,EyeLookOutLeft,EyeLookUpLeft,"
@@ -563,6 +627,45 @@ def _chain_armature(name, bones):
     return obj
 
 
+def test_props_stick_to_head_or_chest_and_link_pauses_while_recording():
+    from auteur import body, ditherlink, face as face_mod
+    from mathutils import Vector
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    rig = _chain_armature("Ada_head_rig", [
+        ("spine_05", (0, 0, 1.2), (0, 0, 1.4), None),
+        ("neck_01", (0, 0, 1.4), (0, 0, 1.5), "spine_05"),
+        ("head", (0, 0, 1.5), (0, 0, 1.75), "neck_01"),
+    ])
+    assert body.prop_bone(rig, "HEAD").name == "head" and body.prop_bone(rig, "CHEST").name == "spine_05"
+    hat = bpy.data.objects.new("Hat", None)
+    poncho = bpy.data.objects.new("Poncho", None)
+    for o, z in ((hat, 1.8), (poncho, 1.3)):
+        bpy.context.scene.collection.objects.link(o)
+        o.location = (0, 0, z)
+    bpy.context.view_layer.update()
+    body.stick_to(hat, rig, body.prop_bone(rig, "HEAD"))
+    body.stick_to(poncho, rig, body.prop_bone(rig, "CHEST"))
+    bpy.context.view_layer.update()
+    assert (hat.matrix_world.translation - Vector((0, 0, 1.8))).length < 1e-5  # didn't jump
+    assert (poncho.matrix_world.translation - Vector((0, 0, 1.3))).length < 1e-5
+    rig.pose.bones["neck_01"].rotation_mode = "XYZ"
+    rig.pose.bones["neck_01"].rotation_euler = (0.5, 0, 0)  # nod
+    rig.location = (1, 0, 0)  # step aside
+    bpy.context.view_layer.update()
+    assert hat.matrix_world.translation.x > 0.99 and abs(hat.matrix_world.translation.y) > 0.1  # rides the head
+    assert (poncho.matrix_world.translation - Vector((1, 0, 1.3))).length < 1e-5  # body only
+
+    # The Ditherling link never captures while a take records (a capture freezes Blender).
+    ditherlink.live.active, ditherlink.live.dirty = True, True
+    face_mod.live.recording = True
+    try:
+        assert ditherlink._tick() == bpy.context.scene.auteur_link.interval
+        assert ditherlink.live.paused and ditherlink.live.dirty  # still owed an update
+    finally:
+        face_mod.live.recording, ditherlink.live.active = False, False
+
+
 def test_attach_head_rides_chest_and_hides_body_head():
     from auteur import body
     from mathutils import Euler, Vector
@@ -687,6 +790,74 @@ def test_pixel_art_render_remap_and_live_group():
         assert vals == {"PA_Size": 4.0, "PA_Steps": 3.0, "PA_Dither": 0.5}, vals
     finally:
         pixel_art.unregister()
+
+
+def test_style_blacks_out_outside_the_camera_frame():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+    scene.collection.objects.link(cam)
+    cam.data.passepartout_alpha = 0.5
+    style.setup(scene)
+    assert cam.data.show_passepartout and cam.data.passepartout_alpha == 1.0
+    scene.auteur_style.enabled = False
+    assert abs(cam.data.passepartout_alpha - 0.5) < 1e-6  # yours again when the style is off
+    scene.auteur_style.enabled = True
+    assert cam.data.passepartout_alpha == 1.0
+
+
+def test_hand_tone_flat_bands_and_restore():
+    from auteur import handtone
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x, scene.render.resolution_y = 96, 96
+    scene.eevee.taa_render_samples = 4
+    scene.view_settings.view_transform = "Standard"
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=1)
+    ball = bpy.context.active_object
+    bpy.ops.object.shade_smooth()
+    face_mat = bpy.data.materials.new("Ada_head_shader")
+    face_mat.use_nodes = True
+    ball.data.materials.append(face_mat)
+    glass = bpy.data.materials.new("Glass")
+    glass.use_nodes = True
+    next(n for n in glass.node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs["Alpha"].default_value = 0.3
+    ball.data.materials.append(glass)
+    sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
+    sun.data.energy = 4.0
+    sun.rotation_euler = (0.9, 0.0, 0.9)
+    scene.collection.objects.link(sun)
+    cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+    cam.location, cam.rotation_euler = (0, -5, 0), (math.pi / 2, 0, 0)
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+
+    path = os.path.join(tempfile.mkdtemp(), "hand.png")
+    scene.render.filepath = path
+
+    def flatness():
+        bpy.ops.render.render(write_still=True)
+        img = bpy.data.images.load(path, check_existing=False)
+        px = np.array(img.pixels[:]).reshape(96, 96, 4)[..., :3].mean(-1)
+        bpy.data.images.remove(img)
+        _vals, counts = np.unique(np.round(px[px > 0.005], 2), return_counts=True)
+        return np.sort(counts)[::-1][:5].sum() / counts.sum()  # share of the 5 most common tones
+
+    smooth = flatness()
+    assert handtone.apply([ball]) == 1  # glass keeps its own look
+    hand = ball.material_slots[0].material
+    assert hand.name == "Ada_head_shader (Hand)" and hand[handtone.ORIGINAL] == "Ada_head_shader"
+    assert ball.material_slots[1].material == glass and face_mat.use_fake_user
+    assert any(n.type == "GROUP" and n.node_tree.name == handtone.GROUP for n in hand.node_tree.nodes)
+    assert handtone.apply([ball]) == 0  # already hand-toned
+
+    banded = flatness()
+    assert banded > 0.6 and banded > 2.5 * smooth, (banded, smooth)  # flat zones, not a gradient
+
+    assert handtone.restore([ball]) == 1 and ball.material_slots[0].material == face_mat
 
 
 def test_pixel_glass_is_clean_see_through_at_one_sample():

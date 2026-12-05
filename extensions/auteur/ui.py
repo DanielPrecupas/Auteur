@@ -12,7 +12,15 @@ class AUTEUR_PT_main(bpy.types.Panel):
     bl_label = "Auteur"
 
     def draw(self, context):
-        self.layout.label(text="Act. Stage. Shoot. Stylize.", icon="SEQUENCE")
+        layout = self.layout
+        layout.label(text="Act. Stage. Shoot. Stylize.", icon="SEQUENCE")
+        st = context.scene.auteur_step
+        row = layout.row(align=True)
+        row.label(text="Animate on")
+        row.prop(st, "on", expand=True)
+        sub = row.row(align=True)
+        sub.active = st.on != "1"
+        sub.prop(st, "cameras", text="", icon="OUTLINER_OB_CAMERA")
 
 
 class AUTEUR_PT_performance(bpy.types.Panel):
@@ -39,7 +47,6 @@ class AUTEUR_PT_performance(bpy.types.Panel):
         col = layout.column(align=True)
         col.prop(s, "smooth")
         col.prop(s, "exaggerate")
-        col.prop(s, "step")
         box = layout.box()
         box.prop(s, "pose_to_pose")
         sub = box.column(align=True)
@@ -160,6 +167,11 @@ class AUTEUR_PT_body(bpy.types.Panel):
             layout.operator("auteur.attach_head", text=f"Put Head on {target.name}", icon="BONE_DATA")
         if attached:
             layout.operator("auteur.detach_head", icon="UNLINKED")
+        if rigs:
+            layout.label(text="Props (hats, glasses, clothes): select, then", icon="MOD_CLOTH")
+            row = layout.row(align=True)
+            row.operator("auteur.stick_to", text="Stick to Head", icon="USER").where = "HEAD"
+            row.operator("auteur.stick_to", text="Stick to Chest", icon="MOD_ARMATURE").where = "CHEST"
 
 
 class AUTEUR_PT_shots(bpy.types.Panel):
@@ -390,6 +402,10 @@ class AUTEUR_PT_ditherling(bpy.types.Panel):
             box.label(text=f"Writing {bpy.path.basename(ditherlink.live.path)}  ({ditherlink.live.writes} updates)",
                       icon="IMAGE_DATA")
             box.label(text="In Ditherling: Live link > pick it (path copied)", icon="INFO")
+            if ditherlink.live.paused:
+                box.label(text=f"Paused {ditherlink.live.paused}", icon="PAUSE")
+            elif ditherlink.live.capture_ms > 150:
+                box.label(text=f"Each update costs {ditherlink.live.capture_ms:.0f} ms of Blender's time", icon="TIME")
             if ditherlink.live.error:
                 box.label(text=ditherlink.live.error, icon="ERROR")
         col = layout.column(align=True)
@@ -414,6 +430,9 @@ class AUTEUR_PT_style(bpy.types.Panel):
         st = context.scene.auteur_style
         node = style.group_node(context.scene)
         layout.operator("auteur.style_setup", icon="NODE_COMPOSITING")
+        row = layout.row(align=True)
+        row.operator("auteur.hand_tone", icon="BRUSH_DATA")
+        row.operator("auteur.hand_restore", text="", icon="LOOP_BACK")
         layout.operator("auteur.pixel_glass", icon="MATSHADERBALL")
         if node is None:
             return

@@ -624,10 +624,11 @@ def stop_record():
         result[0][HEAD_TAKE_KEY] = head.name
         live.rig_saved_action = head.name
         rig.animation_data.action = None
-    from . import shots
+    from . import shots, stepping
     shots.set_active_take(scene, result[0], load=False)  # the cuts made while recording belong to it
     start, end = (int(round(v)) for v in result[0].frame_range)
     scene.frame_start, scene.frame_end = start, end
+    stepping.apply(scene)  # the new take plays on the scene's cadence (on 2s...)
     return result
 
 
@@ -669,7 +670,8 @@ def tick():
     if gui is None:
         stop_live()
         return None
-    if latest is not None:
+    from . import stepping
+    if latest is not None and not stepping.hold_live(bpy.context.scene):  # on 2s: hold the pose
         try:
             if latest[0] == "mh":
                 _solver(gui).apply(gui, latest[2])
@@ -785,10 +787,11 @@ def use_take(gui, action, play=False):
             rig.animation_data.action = None
             reset_head(rig)
     scene = bpy.context.scene
-    from . import shots
+    from . import shots, stepping
     shots.set_active_take(scene, action)  # its own camera/light cuts come with it
     start, end = (int(round(v)) for v in action.frame_range)
     scene.frame_start, scene.frame_end = start, end
+    stepping.apply(scene)
     scene.frame_set(start)
     if play and bpy.context.screen and not bpy.context.screen.is_animation_playing:
         bpy.ops.screen.animation_play()
