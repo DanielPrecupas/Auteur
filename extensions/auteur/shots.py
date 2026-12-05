@@ -162,11 +162,19 @@ def build(scene, subject, front="-Y", ortho=False):
         cam.rotation_mode = "QUATERNION"
         cam.rotation_quaternion = rot
         cams.append(cam)
+    _style_frame(scene)
     lights.ensure_bank(scene)
     rig = scene.auteur_shots.light_rig
     if rig:
         lights.apply(scene, rig)  # the rig follows the new target
     return cams
+
+
+def _style_frame(scene):
+    from . import style
+    st = getattr(scene, "auteur_style", None)
+    if st is not None and st.enabled and style.group_node(scene) is not None:
+        style.frame_only(scene, True)  # new cameras black out the outside too
 
 
 def shot_cameras(scene):
@@ -645,6 +653,7 @@ def add_angle(context):
         cam.parent = target
         cam.matrix_parent_inverse = Matrix.Identity(4)
     cam.matrix_world = matrix
+    _style_frame(scene)
     return cam
 
 

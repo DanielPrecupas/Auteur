@@ -18,6 +18,7 @@ from bpy.app.handlers import persistent
 from . import style
 
 DEFAULT_INTERVAL = 0.4  # Ditherling polls its live file every 400 ms
+MAX_SHARE = 0.25  # a capture freezes Blender (a viewport render): spend at most this share of the time on it
 
 
 class _Live:
@@ -30,6 +31,8 @@ class _Live:
     error = ""
     style_was = None  # Auteur Style enabled before linking (it's muted while linked)
     shot = None  # (camera, frame) of the last capture
+    capture_ms = 0.0
+    paused = ""  # why captures are on hold (shown in the panel)
 
 
 live = _Live()
@@ -195,8 +198,13 @@ def _tick():
         return None
     scene = _scene()
     interval = scene.auteur_link.interval if scene else DEFAULT_INTERVAL
+    from . import face
+    live.paused = "while a take records" if face.live.recording else ""
+    if live.paused:
+        return interval  # never steal frames from a recording; catches up after
     if live.dirty and not live.busy and scene is not None:
         live.dirty, live.busy = False, True
+        started = time.perf_counter()
         try:
             capture(bpy.context.window_manager, scene, live.path)
             live.shot = _shot(scene)
@@ -207,6 +215,10 @@ def _tick():
             print("Auteur Ditherling link:", e)
         finally:
             live.busy = False
+            spent = time.perf_counter() - started
+            live.capture_ms = spent * 1000
+            # Live mocap changes the scene every frame: without a cap, Blender would do nothing but capture.
+            return max(interval, spent * (1 - MAX_SHARE) / MAX_SHARE)
     return interval
 
 

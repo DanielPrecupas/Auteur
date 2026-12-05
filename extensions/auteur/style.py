@@ -14,7 +14,7 @@ import numpy as np
 from bpy.app.handlers import persistent
 
 GROUP_NAME = "Auteur Style"
-GROUP_VERSION = 3
+GROUP_VERSION = 5
 THRESHOLD_NAME = "Auteur Threshold"
 NODE_NAME = "Auteur Style"
 
@@ -211,31 +211,27 @@ def render_size(scene):
 
 
 def ensure_threshold(scene):
-    """The dither pattern tiled in pixel_size blocks, at render size (cells line up with pixels)."""
-    w, h = render_size(scene)
-    st = scene.auteur_style
-    px, algo = st.pixel_size, st.algo
+    """One tile of the dither pattern (one pixel per cell). The group repeats it over whatever it
+    composites (the render, or the viewport at any zoom) in pixel_size blocks."""
+    algo = scene.auteur_style.algo
+    m = threshold_map(algo)
+    n = m.shape[0]
     img = bpy.data.images.get(THRESHOLD_NAME)
-    if (img is not None and tuple(img.size) == (w, h) and img.get("auteur_px") == px
-            and img.get("auteur_algo") == algo):
+    if img is not None and tuple(img.size) == (n, n) and img.get("auteur_algo") == algo:
         return img
-    if img is not None and tuple(img.size) != (w, h):
+    if img is not None and tuple(img.size) != (n, n):
         bpy.data.images.remove(img)  # packed float images don't resize reliably: rebuild
         img = None
     if img is None:
-        img = bpy.data.images.new(THRESHOLD_NAME, w, h, alpha=False, float_buffer=True)
+        img = bpy.data.images.new(THRESHOLD_NAME, n, n, alpha=False, float_buffer=True)
     img.colorspace_settings.name = "Non-Color"
-    m = threshold_map(algo)
-    n = m.shape[0]
-    ys, xs = np.mgrid[0:h, 0:w]
-    t = m[(ys // px) % n, (xs // px) % n]  # same block grid as the Pixelate node
-    rgba = np.empty((h, w, 4), dtype=np.float32)
-    rgba[..., :3] = t[..., None]
+    rgba = np.empty((n, n, 4), dtype=np.float32)
+    rgba[..., :3] = m[..., None]
     rgba[..., 3] = 1.0
     img.pixels.foreach_set(rgba.ravel())
     img.update()
     img.pack()
-    img["auteur_px"], img["auteur_algo"] = px, algo
+    img["auteur_algo"] = algo
     return img
 
 
@@ -257,7 +253,8 @@ def build_group(ng):
     iface.clear()
     iface.new_socket("Image", in_out="INPUT", socket_type="NodeSocketColor")
     params = (("Steps", 1.0), ("Strength", 1.0), ("Bright", 0.0), ("Contrast", 1.0), ("Gamma", 1.0),
-              ("Invert", 0.0), ("Palette", 1.0), ("AgX", 1.0))
+              ("Invert", 0.0), ("Palette", 1.0), ("AgX", 1.0), ("Pixel", 1.0), ("Tile", 4.0),
+              ("Render Width", 1920.0))
     for name, val in params:
         iface.new_socket(name, in_out="INPUT", socket_type="NodeSocketFloat").default_value = val
     iface.new_socket("Background", in_out="INPUT", socket_type="NodeSocketColor").default_value = (0, 0, 0, 1)
@@ -283,9 +280,21 @@ def build_group(ng):
             link(v, sock) if hasattr(v, "is_output") else setattr(sock, "default_value", v)
         return m.outputs[0]
 
+    # Blocks are render pixels, whatever size this runs at: the viewport composites at screen
+    # resolution, so without this it showed a finer dither than the render would make.
+    info = place(n.new("CompositorNodeImageInfo"), 3)
+    link(g["Image"], info.inputs["Image"])
+    width = place(n.new("ShaderNodeVectorMath"), 3)
+    width.operation = "DOT_PRODUCT"
+    link(info.outputs["Dimensions"], width.inputs[0])
+    width.inputs[1].default_value = (1.0, 0.0, 0.0)
+    scale = math("DIVIDE", width.outputs["Value"], g["Render Width"])
+    block = math("MAXIMUM", math("ROUND", math("MULTIPLY", g["Pixel"], scale)), 1.0)
+
     pix = place(n.new("CompositorNodePixelate"))
     pix.name = "Pixelate"
     link(g["Image"], pix.inputs["Color"])
+    link(block, pix.inputs["Size"])
 
     # Tone-map to display values first (AgX or plain sRGB), so dithering happens on what you see.
     names = _cs_names()
@@ -305,10 +314,35 @@ def build_group(ng):
     sep = place(n.new("CompositorNodeSeparateColor"))
     link(next(s for s in pick.outputs if s.type == "RGBA"), sep.inputs["Image"])
 
-    thr = place(n.new("CompositorNodeImage"), 2)
-    thr.name = "Threshold"
+    # Threshold: the pattern tile repeated over the whole image, one cell per pixel_size block,
+    # whatever size it is composited at (a fixed-size map left the rest of a zoomed viewport undithered).
+    tile = place(n.new("CompositorNodeImage"), 2)
+    tile.name = "Threshold"
+    coords = place(n.new("CompositorNodeImageCoordinates"), 2)
+    link(pix.outputs["Color"], coords.inputs["Image"])
+
+    def vec(op, a, b=None, scale=None):
+        v = place(n.new("ShaderNodeVectorMath"), 2)
+        v.operation = op
+        link(a, v.inputs[0])
+        if b is not None:
+            v.inputs[1].default_value = b
+        if scale is not None:
+            link(scale, v.inputs["Scale"])
+        return v.outputs["Vector"]
+
+    cell = vec("FLOOR", vec("SCALE", coords.outputs["Pixel"], scale=math("DIVIDE", 1.0, block)))
+    uv = vec("SCALE", vec("ADD", cell, (0.5, 0.5, 0.0)), scale=math("DIVIDE", 1.0, g["Tile"]))
+    uv = vec("ADD", uv, (0.0, 0.0, 1.0))  # Map UV masks its output with the UV's 3rd component
+    mapuv = place(n.new("CompositorNodeMapUV"), 2)
+    mapuv.name = "Tile Map"
+    link(tile.outputs["Image"], mapuv.inputs["Image"])
+    link(uv, mapuv.inputs["UV"])
+    mapuv.inputs["Interpolation"].default_value = "Nearest"
+    mapuv.inputs["Extension X"].default_value = "Repeat"
+    mapuv.inputs["Extension Y"].default_value = "Repeat"
     # Ditherling: q = round(v*steps + (t-0.5)*strength) = floor(v*steps + 0.5 + (t-0.5)*strength)
-    offset = math("MULTIPLY_ADD", math("SUBTRACT", thr.outputs["Image"], 0.5), g["Strength"], 0.5)
+    offset = math("MULTIPLY_ADD", math("SUBTRACT", mapuv.outputs["Image"], 0.5), g["Strength"], 0.5)
     inv_a = math("MULTIPLY_ADD", g["Invert"], -2.0, 1.0)  # x*(1-2i) + i
 
     def tone(x):
@@ -415,7 +449,11 @@ def sync(scene):
         pix.inputs["Size"].default_value = st.pixel_size
     else:
         pix.pixel_size = st.pixel_size
-    ng.nodes["Threshold"].image = ensure_threshold(scene)
+    tile = ensure_threshold(scene)
+    ng.nodes["Threshold"].image = tile
+    node.inputs["Pixel"].default_value = st.pixel_size
+    node.inputs["Render Width"].default_value = render_size(scene)[0]
+    node.inputs["Tile"].default_value = tile.size[0]
     colors = even_out(ng.nodes["Palette"].color_ramp)
     c = st.contrast
     i = node.inputs
@@ -432,6 +470,24 @@ def sync(scene):
     if st.solid_bg:
         scene.render.film_transparent = True  # world still lights the scene, just isn't drawn
     node.mute = not st.enabled
+    frame_only(scene, st.enabled)
+
+
+PP_KEY = "auteur_passepartout"
+
+
+def frame_only(scene, on):
+    """In camera view, black out everything outside the frame while the style is on: the viewport
+    only stylizes inside the camera border, the rest would show the raw scene."""
+    for cam in {o.data for o in scene.objects if o.type == "CAMERA"}:
+        if on:
+            if PP_KEY not in cam:
+                cam[PP_KEY] = [float(cam.show_passepartout), cam.passepartout_alpha]
+            cam.show_passepartout, cam.passepartout_alpha = True, 1.0
+        elif PP_KEY in cam:
+            show, alpha = cam[PP_KEY]
+            cam.show_passepartout, cam.passepartout_alpha = bool(show), alpha
+            del cam[PP_KEY]
 
 
 def setup(scene):
@@ -484,6 +540,23 @@ def apply_preset(scene, preset_id):
 def _refresh_before_render(scene, *_):
     if group_node(scene) is not None:
         sync(scene)
+
+
+_bus_owner = object()
+
+
+def _on_resolution(*_):
+    scene = bpy.context.scene
+    if scene is not None and group_node(scene) is not None:
+        sync(scene)  # the viewport's block size follows the render resolution
+
+
+@persistent
+def _subscribe(*_):
+    bpy.msgbus.clear_by_owner(_bus_owner)
+    for prop in ("resolution_x", "resolution_percentage"):
+        bpy.msgbus.subscribe_rna(key=(bpy.types.RenderSettings, prop), owner=_bus_owner, args=(),
+                                 notify=_on_resolution)
 
 
 def _update(self, context):
@@ -671,9 +744,15 @@ def register():
     bpy.types.Scene.auteur_style = bpy.props.PointerProperty(type=AuteurStyleSettings)
     if _refresh_before_render not in bpy.app.handlers.render_pre:
         bpy.app.handlers.render_pre.append(_refresh_before_render)
+    _subscribe()
+    if _subscribe not in bpy.app.handlers.load_post:  # file loads drop subscriptions
+        bpy.app.handlers.load_post.append(_subscribe)
 
 
 def unregister():
+    bpy.msgbus.clear_by_owner(_bus_owner)
+    if _subscribe in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_subscribe)
     if _refresh_before_render in bpy.app.handlers.render_pre:
         bpy.app.handlers.render_pre.remove(_refresh_before_render)
     del bpy.types.Scene.auteur_style
