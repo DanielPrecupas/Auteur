@@ -558,16 +558,46 @@ def recenter_head():
     live.head_zero = None
 
 
+def _playback(play):
+    """Start/stop timeline playback from code (works from buttons and timers)."""
+    wm = bpy.context.window_manager
+    win = bpy.context.window or (wm.windows[0] if wm.windows else None)
+    if win is None:
+        return
+    with bpy.context.temp_override(window=win, screen=win.screen):
+        playing = bool(bpy.context.screen and bpy.context.screen.is_animation_playing)
+        if play and not playing:
+            bpy.ops.screen.animation_play()
+        elif not play and playing:
+            bpy.ops.screen.animation_cancel(restore_frame=False)
+
+
 def start_record():
+    """Record from the playhead, with the timeline running in real time: what you see moving is
+    where the take lands, and live shot cuts drop exactly there."""
+    from . import shots
+    scene = bpy.context.scene
+    shots.set_active_take(scene, None)  # keep the loaded take's cuts with it; the new take starts clean
+    fps = scene.render.fps / scene.render.fps_base
+    live.rec_saved = (scene.frame_end, scene.sync_mode)
+    scene.frame_end = max(scene.frame_end, scene.frame_current + int(fps * 600))  # no loop mid-take
+    scene.sync_mode = "FRAME_DROP"  # keep the playhead on the clock
     live.recording, live.samples = True, []
-    live.rec_start_frame = bpy.context.scene.frame_current
-    live.rec_start_time = time.perf_counter()  # shot cuts made while recording are timed from here
+    live.rec_start_frame = scene.frame_current
+    live.rec_start_time = time.perf_counter()
     live.rec_head_zero = live.head_zero
+    _playback(True)
 
 
 def stop_record():
     """Bake what was recorded into a new face take. Returns (take, frames, keyed) or None."""
     live.recording = False
+    _playback(False)
+    scene = bpy.context.scene
+    saved = getattr(live, "rec_saved", None)
+    if saved is not None:
+        scene.frame_end, scene.sync_mode = saved
+        live.rec_saved = None
     samples, live.samples = live.samples, []
     gui = bpy.data.objects.get(live.gui)
     mode = samples[-1][0] if samples else None
@@ -594,6 +624,10 @@ def stop_record():
         result[0][HEAD_TAKE_KEY] = head.name
         live.rig_saved_action = head.name
         rig.animation_data.action = None
+    from . import shots
+    shots.set_active_take(scene, result[0], load=False)  # the cuts made while recording belong to it
+    start, end = (int(round(v)) for v in result[0].frame_range)
+    scene.frame_start, scene.frame_end = start, end
     return result
 
 
@@ -751,6 +785,8 @@ def use_take(gui, action, play=False):
             rig.animation_data.action = None
             reset_head(rig)
     scene = bpy.context.scene
+    from . import shots
+    shots.set_active_take(scene, action)  # its own camera/light cuts come with it
     start, end = (int(round(v)) for v in action.frame_range)
     scene.frame_start, scene.frame_end = start, end
     scene.frame_set(start)
@@ -773,6 +809,50 @@ class AUTEUR_OT_face_take(bpy.types.Operator):
         if not is_face_board(gui) or action is None:
             return {"CANCELLED"}
         use_take(gui, action, self.play)
+        return {"FINISHED"}
+
+
+def delete_take(gui, action):
+    """Remove a take with everything made from it: head turns, stylized version, its cuts."""
+    from . import shots
+    scene = bpy.context.scene
+    if shots.active_take(scene) == action:
+        for m in shots.edit_markers(scene):
+            scene.timeline_markers.remove(m)
+        scene[shots.ACTIVE_TAKE] = ""
+    styl = bpy.data.actions.get(action.name + performance.SUFFIX)
+    head = bpy.data.actions.get(action.get(HEAD_TAKE_KEY, ""))
+    ad = gui.animation_data
+    if ad is not None and ad.action in (action, styl):
+        ad.action = None
+    rig = head_rig(gui)
+    if rig is not None and rig.animation_data is not None and head is not None and rig.animation_data.action == head:
+        rig.animation_data.action = None
+        reset_head(rig)
+    for a in (styl, head, action):
+        if a is not None:
+            bpy.data.actions.remove(a)
+
+
+class AUTEUR_OT_face_delete_take(bpy.types.Operator):
+    bl_idname = "auteur.face_delete_take"
+    bl_label = "Delete Take"
+    bl_description = "Delete this take, its head turns, its stylized version and its cuts (Ctrl+Z brings it back)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: bpy.props.StringProperty()
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event, title=f"Delete {self.action}?",
+                                                     confirm_text="Delete")
+
+    def execute(self, context):
+        action = bpy.data.actions.get(self.action)
+        gui = bpy.data.objects.get(self.action.split("_FaceTake_")[0]) if action else None
+        if action is None or gui is None:
+            return {"CANCELLED"}
+        delete_take(gui, action)
+        self.report({"INFO"}, f"Deleted {self.action}")
         return {"FINISHED"}
 
 
@@ -836,7 +916,7 @@ class AUTEUR_OT_import_face(bpy.types.Operator):
 
 
 classes = (AuteurFaceSettings, AUTEUR_OT_import_face, AUTEUR_OT_face_live, AUTEUR_OT_face_record,
-           AUTEUR_OT_face_take, AUTEUR_OT_face_center_head)
+           AUTEUR_OT_face_take, AUTEUR_OT_face_center_head, AUTEUR_OT_face_delete_take)
 
 
 def register():

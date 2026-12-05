@@ -783,25 +783,162 @@ def test_shot_board_frames_follows_and_records_cuts():
     rig.location = (0, 0, 0)
     rig.pose.bones["head"].rotation_euler = (0, 0, 0)
 
-    # Cuts while recording become camera markers; lights become constant keys.
+    # Cuts become markers: cameras bound to shots, lights as "Light: ..." markers.
     assert shots.cut_to(scene, "2", frame=10).name.startswith("Shot 2")
     shots.cut_to(scene, "6", frame=30)
-    shots.light_to(scene, 1, frame=10)   # Rembrandt
-    shots.light_to(scene, 6, frame=30)   # Red Alarm
-    marks = sorted((m.frame, m.camera["auteur_shot"]) for m in scene.timeline_markers)
+    shots.light_to(scene, "Rembrandt", frame=10)
+    shots.light_to(scene, "Red Alarm", frame=30)
+    marks = sorted((m.frame, m.camera["auteur_shot"]) for m in scene.timeline_markers if m.camera)
     assert marks == [(10, "2"), (30, "6")], marks
+    assert sorted(m.name for m in shots.edit_markers(scene, "light")) == ["Light: Red Alarm", "Light: Rembrandt"]
     key = bpy.data.objects["Auteur Key"]
     scene.frame_set(20)
     assert scene.camera["auteur_shot"] == "2"
     assert abs(key.data.energy - 80) < 1e-4 and key.data.color[1] > 0.8, (key.data.energy, key.data.color[:])
     scene.frame_set(29)
-    assert abs(key.data.energy - 80) < 1e-4  # constant: no fade into the next setup
+    assert abs(key.data.energy - 80) < 1e-4  # a cut, not a fade into the next setup
     scene.frame_set(31)
     assert scene.camera["auteur_shot"] == "6" and key.data.color[1] < 0.1, key.data.color[:]
-    assert bpy.data.objects["Auteur Under"].data.energy == 0
+    assert bpy.data.objects["Auteur Fill"].hide_render  # Red Alarm has no fill
 
     shots.clear_cuts(scene)
-    assert not scene.timeline_markers and key.animation_data is None
+    assert not scene.timeline_markers
+
+
+def test_light_rigs_library_bank_tweak_and_angles():
+    from auteur import lights, shots
+    from mathutils import Vector
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    rig = _chain_armature("Actor", [("head", (0, 0, 1.5), (0, 0, 1.75), None)])
+    sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
+    scene.collection.objects.link(sun)
+    shots.build(scene, rig)
+    eyes = bpy.data.objects[shots.TARGET_NAME]
+    bpy.context.view_layer.update()
+
+    # Shift+1.. = the bank (the default one until you change it), Shift+0 = the scene's lights.
+    assert shots.bank_key(scene, 1) == "Three-Point" and shots.bank_key(scene, 0) == lights.OFF
+    assert len(lights.LIBRARY) >= 20 and all(len(l) for _c, _n, _a, l in lights.LIBRARY)
+    scene.world = bpy.data.worlds.new("Sky")
+    scene.world.use_nodes = True
+    bg = next(n for n in scene.world.node_tree.nodes if n.type == "BACKGROUND")
+    bg.inputs["Strength"].default_value = 2.0
+    assert shots.light_to(scene, "Three-Point") == "Three-Point"
+    on = {r for r, o in lights.pool().items() if not o.hide_render}
+    assert on == {"Key", "Fill", "Back"}, on
+    assert sun.hide_render  # the rig is the whole look...
+    bpy.context.view_layer.update()
+    key = lights.pool()["Key"]
+    to_eyes = (eyes.matrix_world.translation - key.matrix_world.translation).normalized()
+    aim = key.matrix_world.to_quaternion() @ Vector((0, 0, -1))
+    assert aim.dot(to_eyes) > 0.999, aim.dot(to_eyes)  # aimed at the face
+    assert key.matrix_world.translation.y < eyes.matrix_world.translation.y  # in front of it (-Y)
+    assert abs(bg.inputs["Strength"].default_value - 2.0 * lights.LIBRARY_AMBIENT["Three-Point"]) < 1e-4
+    shots.light_to(scene, "Noir")  # each rig sets its own ambient, from the world's own strength
+    assert abs(bg.inputs["Strength"].default_value - 2.0 * lights.LIBRARY_AMBIENT["Noir"]) < 1e-4
+    shots.light_to(scene, lights.OFF)
+    assert bg.inputs["Strength"].default_value == 2.0
+    assert not sun.hide_render and all(o.hide_render for o in lights.pool().values())  # ...until it's off
+
+    # Flicker renders: the fire's energy moves frame to frame.
+    shots.light_to(scene, "Firelight")
+    fire = lights.pool()["Fire"]
+    values = set()
+    for f in range(1, 12):
+        scene.frame_set(f)
+        values.add(round(fire.data.energy, 2))
+    assert len(values) > 5 and min(values) > 0, values
+    shots.light_to(scene, "Rembrandt")
+    assert lights.pool()["Key"].data.animation_data is None or lights._energy_curve(lights.pool()["Key"].data) is None
+
+    # Tweak in the viewport, save as your own rig; it comes back exactly.
+    assert not lights.edited(scene)
+    key = lights.pool()["Key"]
+    key.location.x += 0.3
+    key.data.energy = 123
+    assert lights.edited(scene)
+    assert bpy.ops.auteur.light_rig_save_new("EXEC_DEFAULT", name="Mine") == {"FINISHED"}
+    assert [r.name for r in scene.auteur_shots.rigs][-1] == "Mine" and not lights.edited(scene)
+    moved = key.location.copy()
+    shots.light_to(scene, "Split")
+    shots.light_to(scene, "Mine")
+    assert (lights.pool()["Key"].location - moved).length < 1e-3 and abs(lights.pool()["Key"].data.energy - 123) < 0.01
+
+    # Renaming a rig follows it into the cuts, on screen and in every take.
+    take = bpy.data.actions.new("Ada_face_gui_FaceTake_01")
+    take.use_fake_user = True
+    shots.set_active_take(scene, take)
+    shots.light_to(scene, "Mine", frame=5)
+    shots.set_active_take(scene, take, load=False)
+    scene.auteur_shots.rigs["Mine"].name = "Moody"
+    assert [m.name for m in shots.edit_markers(scene, "light")] == ["Light: Moody"]
+    assert "Light: Moody" in take[shots.EDIT_KEY] and scene.auteur_shots.light_rig == "Moody"
+    scene.auteur_shots.rigs["Moody"].name = "Rembrandt"  # taken: refused
+    assert "Moody" in scene.auteur_shots.rigs
+
+    # Your own angles sit after the built-in shots, on letter keys, and cut like them.
+    cam = bpy.data.objects.new("Angle Q", bpy.data.cameras.new("Angle Q"))
+    bpy.data.collections[shots.CAM_COLLECTION].objects.link(cam)
+    cam["auteur_shot"], cam["auteur_label"] = "Q", "Over Shoulder"
+    assert shots.shot_cameras(scene)[-1] == cam and shots.custom_cameras(scene) == [cam]
+    assert shots.cut_to(scene, "Q", frame=20) == cam and shots.shot_label(cam) == "Over Shoulder"
+    shots.set_active_take(scene, take, load=False)
+    shots.delete_angle(scene, cam)
+    shots.load_edit(scene, take)  # its cut is skipped, not left behind as a dead marker
+    assert all(m.camera is not None for m in shots.edit_markers(scene, "cam"))
+    assert not [m for m in scene.timeline_markers if m.name == "Angle Q"]
+
+
+def test_shot_edit_per_take_punch_in_and_delete():
+    from auteur import shots
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    gui = _chain_armature("Ada_face_gui", [("CTRL_C_jaw", (0, 0, 0), (0, 0, 0.1), None)])
+    rig = _chain_armature("Actor", [("head", (0, 0, 1.5), (0, 0, 1.75), None)])
+    shots.build(scene, rig)
+    take1 = bpy.data.actions.new("Ada_face_gui_FaceTake_01")
+    take2 = bpy.data.actions.new("Ada_face_gui_FaceTake_02")
+    for t in (take1, take2):
+        t.use_fake_user = True
+
+    # Each take keeps its own edit; loading a take brings its cuts back.
+    shots.set_active_take(scene, take1)
+    shots.cut_to(scene, "2", frame=10)
+    shots.set_active_take(scene, take2)
+    assert not shots.edit_markers(scene)
+    shots.cut_to(scene, "6", frame=5)
+    shots.set_active_take(scene, take1)
+    assert [(m.frame, m.name) for m in shots.edit_markers(scene)] == [(10, "Shot 2 Close-Up")]
+    shots.set_active_take(scene, take2)
+    assert [(m.frame, m.name) for m in shots.edit_markers(scene)] == [(5, "Shot 6 Profile")]
+
+    # Punch-in: a pass from frame 1 replaces old cuts up to each new cut, and up to where it stops.
+    shots.clear_cuts(scene)
+    for f, k in ((5, "1"), (20, "3"), (40, "4"), (60, "5")):
+        shots.cut_to(scene, k, frame=f)
+    shots.begin_pass(1)
+    shots.cut_to(scene, "2", frame=10)
+    shots.cut_to(scene, "6", frame=30)
+    shots.end_pass(scene, 50)
+    assert [(m.frame, m.camera["auteur_shot"]) for m in sorted(shots.edit_markers(scene), key=lambda m: m.frame)] ==         [(10, "2"), (30, "6"), (60, "5")]
+    # Just watching (a pass with no cuts) erases nothing.
+    shots.begin_pass(1)
+    shots.end_pass(scene, 100)
+    assert len(shots.edit_markers(scene)) == 3
+
+    # Delete: the take, its head turns, its stylized copy and (if loaded) its cuts go.
+    from auteur import face as face_mod
+    head = bpy.data.actions.new("Actor_HeadTake_02")
+    take2[face_mod.HEAD_TAKE_KEY] = head.name
+    styl = bpy.data.actions.new(take2.name + ".auteur")
+    face_mod.delete_take(gui, take2)
+    assert not any(bpy.data.actions.get(n) for n in ("Ada_face_gui_FaceTake_02", "Actor_HeadTake_02",
+                                                     "Ada_face_gui_FaceTake_02.auteur"))
+    assert not shots.edit_markers(scene) and shots.active_take(scene) is None
+    assert bpy.data.actions.get("Ada_face_gui_FaceTake_01") is not None
 
 
 def test_ditherling_link_paths_clip_and_restore():

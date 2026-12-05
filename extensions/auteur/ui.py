@@ -1,6 +1,8 @@
+import json
+
 import bpy
 
-from . import body, ditherlink, face, performance, shots, style
+from . import body, ditherlink, face, lights, performance, shots, style
 
 
 class AUTEUR_PT_main(bpy.types.Panel):
@@ -123,8 +125,14 @@ class AUTEUR_PT_face(bpy.types.Panel):
                       icon="PLAY" if take == raw_current else "BLANK1")
             op = row.operator("auteur.face_take", text="", icon="PLAY")
             op.action, op.play = take.name, True
+            cuts = len(json.loads(take.get(shots.EDIT_KEY, "[]")))
+            sub = row.row(align=True)
+            sub.enabled = bool(shots.shot_cameras(bpy.context.scene))
+            sub.operator("auteur.direct_take", text=str(cuts) if cuts else "",
+                         icon="OUTLINER_OB_CAMERA").action = take.name
+            row.operator("auteur.face_delete_take", text="", icon="X").action = take.name
         if takes:
-            box.label(text="Stylize the playing take under Performance")
+            box.label(text="Camera button: replay the take and cut shots live over it", icon="INFO")
 
 
 class AUTEUR_PT_body(bpy.types.Panel):
@@ -158,13 +166,29 @@ class AUTEUR_PT_shots(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Auteur"
-    bl_label = "Shots & Lights"
+    bl_label = "Shots"
     bl_parent_id = "AUTEUR_PT_main"
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
         s = scene.auteur_shots
+        framing = shots.framing_camera(scene)
+        if framing is not None:
+            box = layout.box()
+            box.alert = True
+            box.label(text=f"Framing {shots.shot_label(framing)}", icon="VIEW_CAMERA")
+            box.label(text="Orbit / pan / zoom the view: it moves the camera")
+            col = box.column(align=True)
+            col.prop(framing.data, "lens" if framing.data.type != "ORTHO" else "ortho_scale")
+            col.prop(framing, '["auteur_label"]', text="Name")
+            row = box.row(align=True)
+            row.scale_y = 1.4
+            row.operator("auteur.angle_done", text="Done", icon="CHECKMARK").cut = False
+            row.operator("auteur.angle_done", text=f"Done + Cut at {scene.frame_current}",
+                         icon="MARKER_HLT").cut = True
+            box.operator("auteur.angle_cancel", icon="CANCEL")
+            return
         row = layout.row(align=True)
         row.prop(s, "front", text="Faces")
         row.prop(s, "ortho", text="Flat", toggle=True)
@@ -175,22 +199,174 @@ class AUTEUR_PT_shots(bpy.types.Panel):
         live = shots.AUTEUR_OT_shots_live.running
         row = layout.row(align=True)
         row.scale_y = 1.4
-        row.operator("auteur.shots_live", text="Stop Live Cuts (Esc)" if live else "Live Cuts (keys 1-0)",
+        row.operator("auteur.shots_live", text="Stop Live Cuts (Esc)" if live else "Live Cuts (keys 1-0, Q-P)",
                      icon="PAUSE" if live else "REC", depress=live)
         layout.prop(s, "record_cuts")
+        take = shots.active_take(scene)
+        n = len(shots.edit_markers(scene))
+        layout.label(text=f"Cuts of {take.name.rsplit('_', 1)[-1]}: {n}" if take else f"Cuts (no take loaded): {n}",
+                     icon="SEQUENCE")
 
         grid = layout.grid_flow(columns=2, even_columns=True, align=True)
         for cam in cams:
             key = cam["auteur_shot"]
-            op = grid.operator("auteur.shot_cut", text=f"{key}  {cam.name.split(' ', 2)[2]}",
-                               depress=scene.camera == cam)
-            op.key = key
-
-        layout.label(text="Lights (Shift + number)", icon="LIGHT")
-        grid = layout.grid_flow(columns=2, even_columns=True, align=True)
-        for i, (name, _setup) in enumerate(shots.LIGHT_SETUPS):
-            grid.operator("auteur.shot_light", text=f"{i}  {name}", depress=s.light == i).index = i
+            grid.operator("auteur.shot_cut", text=f"{key}  {shots.shot_label(cam)}",
+                          depress=scene.camera == cam).key = key
+        layout.operator("auteur.angle_add", icon="ADD")
+        customs = shots.custom_cameras(scene)
+        if customs:
+            col = layout.column(align=True)
+            for cam in customs:
+                row = col.row(align=True)
+                row.label(text=cam["auteur_shot"])
+                row.prop(cam, '["auteur_label"]', text="")
+                row.operator("auteur.angle_edit", text="", icon="GREASEPENCIL").name = cam.name
+                row.operator("auteur.angle_delete", text="", icon="X").name = cam.name
         layout.operator("auteur.shots_clear", icon="TRASH")
+
+
+class AUTEUR_UL_light_rigs(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_prop, index=0):
+        row = layout.row(align=True)
+        row.label(text=str(index + 1) if index < 9 else "")
+        row.prop(item, "name", text="", emboss=False)
+        if item.name == context.scene.auteur_shots.light_rig:
+            row.label(text="", icon="LIGHT")
+
+
+class AUTEUR_MT_light_library(bpy.types.Menu):
+    bl_label = "Film Lighting Library"
+
+    def draw(self, context):
+        flow = self.layout.column_flow(columns=len(lights.CATEGORIES))
+        for cat in lights.CATEGORIES:
+            col = flow.column()
+            col.label(text=cat)
+            for c, name, specs in lights.LIBRARY:
+                if c == cat:
+                    col.operator("auteur.light_rig_add", text=f"{name}  ({len(specs)})").name = name
+
+
+class AUTEUR_PT_lights(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auteur"
+    bl_label = "Lights"
+    bl_parent_id = "AUTEUR_PT_main"
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        s = scene.auteur_shots
+        if lights.target() is None:
+            layout.label(text="Build Shots first: rigs light the subject", icon="INFO")
+            return
+        layout.label(text="Cut with Shift+number in Live Cuts", icon="LIGHT")
+        grid = layout.grid_flow(columns=2, even_columns=True, align=True)
+        grid.operator("auteur.shot_light", text=f"0  {lights.OFF}", depress=s.light_rig == lights.OFF).rig = lights.OFF
+        for i, (name, _specs, _amb) in enumerate(lights.bank(scene)):
+            grid.operator("auteur.shot_light", text=f"{i + 1}  {name}" if i < 9 else name,
+                          depress=s.light_rig == name).rig = name
+        col = layout.column(align=True)
+        col.prop(s, "light_gain", slider=True)
+        rig = lights.bank_rig(scene, s.light_rig)
+        if rig is not None:
+            sub = col.row(align=True)
+            sub.active = s.solo
+            sub.prop(rig, "ambient", slider=True)
+        layout.prop(s, "solo")
+
+
+class AUTEUR_PT_light_rigs(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auteur"
+    bl_label = "Rig Bank"
+    bl_parent_id = "AUTEUR_PT_lights"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        s = scene.auteur_shots
+        layout.menu("AUTEUR_MT_light_library", text="Add from Film Library", icon="ADD")
+        if not len(s.rigs):
+            layout.label(text="Default bank: add, remove or reorder to make it yours", icon="INFO")
+            layout.label(text=", ".join(lights.DEFAULT_BANK))
+            return
+        row = layout.row()
+        row.template_list("AUTEUR_UL_light_rigs", "", s, "rigs", s, "rig_index", rows=5)
+        col = row.column(align=True)
+        col.operator("auteur.light_rig_move", text="", icon="TRIA_UP").step = -1
+        col.operator("auteur.light_rig_move", text="", icon="TRIA_DOWN").step = 1
+        col.separator()
+        col.operator("auteur.light_rig_remove", text="", icon="REMOVE")
+        layout.label(text="Order = Shift+number. Saved in this .blend", icon="INFO")
+
+
+class AUTEUR_PT_light_edit(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auteur"
+    bl_label = "Tweak Lights"
+    bl_parent_id = "AUTEUR_PT_lights"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return lights.target() is not None
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        s = scene.auteur_shots
+        on = [(role, obj) for role, obj in sorted(lights.pool().items()) if not obj.hide_render]
+        col = layout.column(align=True)
+        for role, obj in on:
+            row = col.row(align=True)
+            row.operator("auteur.light_select", text=role, depress=obj == context.active_object).role = role
+            row.prop(obj.data, "color", text="")
+            if obj.data.get("auteur_flicker", 0) > 0:
+                row.prop(obj.data, '["auteur_power"]', text="")
+            else:
+                row.prop(obj.data, "energy", text="")
+            row.operator("auteur.light_hide", text="", icon="X").role = role
+        obj = context.active_object
+        if obj is not None and obj in dict(on).values():
+            box = layout.box()
+            d = obj.data
+            box.prop(d, "type", expand=True)
+            box.prop(d, "use_temperature", text="Temperature (K)")
+            if d.use_temperature:
+                box.prop(d, "temperature", text="")
+            if d.type == "AREA":
+                row = box.row(align=True)
+                row.prop(d, "shape", text="")
+                row.prop(d, "size")
+                if d.shape in {"RECTANGLE", "ELLIPSE"}:
+                    row.prop(d, "size_y", text="Y")
+            elif d.type == "SUN":
+                box.prop(d, "angle")
+            else:
+                box.prop(d, "shadow_soft_size", text="Softness")
+                if d.type == "SPOT":
+                    row = box.row(align=True)
+                    row.prop(d, "spot_size", text="Cone")
+                    row.prop(d, "spot_blend", text="Blend")
+            if "auteur_flicker" in d:
+                box.prop(d, '["auteur_flicker"]', text="Flicker", slider=True)
+            box.label(text="G to move it: it stays aimed at the face", icon="INFO")
+        layout.operator("auteur.light_add", icon="ADD")
+        dirty = lights.edited(scene)
+        row = layout.row(align=True)
+        sub = row.row(align=True)
+        sub.alert = dirty
+        sub.enabled = s.light_rig not in {"", lights.OFF}
+        sub.operator("auteur.light_rig_update", text=f"Save to '{s.light_rig}'" if sub.enabled else "Save to Rig",
+                     icon="FILE_TICK")
+        row.operator("auteur.light_rig_save_new", text="Save as New", icon="DUPLICATE")
+        if dirty:
+            layout.label(text="Unsaved: switching rigs drops these changes", icon="ERROR")
 
 
 class AUTEUR_PT_ditherling(bpy.types.Panel):
@@ -265,7 +441,8 @@ class AUTEUR_PT_style(bpy.types.Panel):
 
 
 classes = (AUTEUR_PT_main, AUTEUR_PT_performance, AUTEUR_PT_face, AUTEUR_PT_body, AUTEUR_PT_shots,
-           AUTEUR_PT_style, AUTEUR_PT_ditherling)
+           AUTEUR_UL_light_rigs, AUTEUR_MT_light_library, AUTEUR_PT_lights, AUTEUR_PT_light_rigs,
+           AUTEUR_PT_light_edit, AUTEUR_PT_style, AUTEUR_PT_ditherling)
 
 
 def register():
