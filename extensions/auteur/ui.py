@@ -2,7 +2,7 @@ import json
 
 import bpy
 
-from . import body, ditherlink, face, lights, performance, shots, style
+from . import body, face, lights, performance, shots, style
 
 
 class AUTEUR_PT_main(bpy.types.Panel):
@@ -23,51 +23,11 @@ class AUTEUR_PT_main(bpy.types.Panel):
         sub.prop(st, "cameras", text="", icon="OUTLINER_OB_CAMERA")
 
 
-class AUTEUR_PT_performance(bpy.types.Panel):
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Auteur"
-    bl_label = "Performance"
-    bl_parent_id = "AUTEUR_PT_main"
-
-    def draw(self, context):
-        layout = self.layout
-        obj = context.active_object
-        if obj is None or not hasattr(obj, "auteur_perf"):
-            layout.label(text="Select a captured character")
-            return
-        s = obj.auteur_perf
-        action = obj.animation_data.action if obj.animation_data else None
-        layout.operator("auteur.new_take", icon="ADD")
-        if performance.is_stylized(action):
-            warn = layout.box()
-            warn.alert = True
-            warn.label(text="Stylized copy playing", icon="ERROR")
-            warn.label(text="Click New Take before recording")
-        col = layout.column(align=True)
-        col.prop(s, "smooth")
-        col.prop(s, "exaggerate")
-        box = layout.box()
-        box.prop(s, "pose_to_pose")
-        sub = box.column(align=True)
-        sub.active = s.pose_to_pose
-        sub.prop(s, "pose_spacing")
-        sub.prop(s, "hold")
-        layout.operator("auteur.stylize", icon="ARMATURE_DATA")
-        row = layout.row(align=True)
-        row.operator("auteur.show_raw", icon="REC")
-        row.operator("auteur.show_stylized", icon="SHADERFX")
-        action = obj.animation_data.action if obj.animation_data else None
-        if action is not None:
-            layout.label(text=f"Playing: {action.name}", icon="ACTION")
-
-
 class AUTEUR_PT_face(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Auteur"
     bl_label = "Face"
-    bl_parent_id = "AUTEUR_PT_main"
 
     def draw(self, context):
         layout = self.layout
@@ -140,6 +100,21 @@ class AUTEUR_PT_face(bpy.types.Panel):
             row.operator("auteur.face_delete_take", text="", icon="X").action = take.name
         if takes:
             box.label(text="Camera button: replay the take and cut shots live over it", icon="INFO")
+        if takes:
+            ac = bpy.context.scene.auteur_acting
+            act = layout.box()
+            act.prop(ac, "on", text="Acting (stylize the take)", icon="ARMATURE_DATA", toggle=True)
+            col = act.column(align=True)
+            col.active = ac.on
+            col.prop(ac, "smooth")
+            col.prop(ac, "exaggerate")
+            col.prop(ac, "pose_to_pose")
+            sub = col.row(align=True)
+            sub.active = ac.on and ac.pose_to_pose
+            sub.prop(ac, "pose_spacing", text="Spacing")
+            sub.prop(ac, "hold")
+            if not ac.on:
+                act.label(text="Off: the raw capture plays", icon="INFO")
 
 
 class AUTEUR_PT_body(bpy.types.Panel):
@@ -147,7 +122,6 @@ class AUTEUR_PT_body(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "Auteur"
     bl_label = "Body"
-    bl_parent_id = "AUTEUR_PT_main"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
@@ -174,12 +148,32 @@ class AUTEUR_PT_body(bpy.types.Panel):
             row.operator("auteur.stick_to", text="Stick to Chest", icon="MOD_ARMATURE").where = "CHEST"
 
 
+def _make_cut_box(layout, scene, live):
+    """Paused anywhere on the timeline: preview angles with the shot buttons, then commit one."""
+    if live and bpy.context.screen is not None and bpy.context.screen.is_animation_playing:
+        return
+    frame = scene.frame_current
+    here = shots.cut_at(scene, frame)
+    box = layout.box()
+    cam = scene.camera
+    is_shot = cam is not None and cam in shots.shot_cameras(scene)
+    row = box.row(align=True)
+    row.scale_y = 1.5
+    row.operator("auteur.make_cut", icon="MARKER_HLT",
+                 text=f"Make Cut: {shots.shot_label(cam)} at {frame}" if is_shot else "Make Cut")
+    if here is not None:
+        row.operator("auteur.remove_cut", text="", icon="X")
+        box.label(text=f"Cut here already: {here.name if not here.camera else shots.shot_label(here.camera)}",
+                  icon="CHECKMARK")
+    else:
+        box.label(text="Pick angles above to preview, then cut", icon="INFO")
+
+
 class AUTEUR_PT_shots(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Auteur"
     bl_label = "Shots"
-    bl_parent_id = "AUTEUR_PT_main"
 
     def draw(self, context):
         layout = self.layout
@@ -211,7 +205,7 @@ class AUTEUR_PT_shots(bpy.types.Panel):
         live = shots.AUTEUR_OT_shots_live.running
         row = layout.row(align=True)
         row.scale_y = 1.4
-        row.operator("auteur.shots_live", text="Stop Live Cuts (Esc)" if live else "Live Cuts (keys 1-0, Q-P)",
+        row.operator("auteur.shots_live", text="Stop Live Cuts (Esc)" if live else "Live Cuts (keys 1-0, Q-P, moves)",
                      icon="PAUSE" if live else "REC", depress=live)
         layout.prop(s, "record_cuts")
         take = shots.active_take(scene)
@@ -224,6 +218,7 @@ class AUTEUR_PT_shots(bpy.types.Panel):
             key = cam["auteur_shot"]
             grid.operator("auteur.shot_cut", text=f"{key}  {shots.shot_label(cam)}",
                           depress=scene.camera == cam).key = key
+        _make_cut_box(layout, scene, live)
         layout.operator("auteur.angle_add", icon="ADD")
         customs = shots.custom_cameras(scene)
         if customs:
@@ -264,7 +259,6 @@ class AUTEUR_PT_lights(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "Auteur"
     bl_label = "Lights"
-    bl_parent_id = "AUTEUR_PT_main"
 
     def draw(self, context):
         layout = self.layout
@@ -279,6 +273,16 @@ class AUTEUR_PT_lights(bpy.types.Panel):
         for i, (name, _specs, _amb) in enumerate(lights.bank(scene)):
             grid.operator("auteur.shot_light", text=f"{i + 1}  {name}" if i < 9 else name,
                           depress=s.light_rig == name).rig = name
+        playing = context.screen is not None and context.screen.is_animation_playing
+        edit = shots.edit_rig(scene)
+        if not playing and edit is not None and edit != s.light_rig:
+            box = layout.box()
+            box.label(text=f"Previewing {s.light_rig} (the edit plays {edit} here)", icon="LIGHT")
+            row = box.row(align=True)
+            row.scale_y = 1.3
+            row.operator("auteur.relight", text="This Shot", icon="SEQUENCE").scope = "SHOT"
+            row.operator("auteur.relight", text="Whole Take", icon="FILE_MOVIE").scope = "TAKE"
+            row.operator("auteur.relight", text="Cut Here", icon="MARKER_HLT").scope = "CUT"
         col = layout.column(align=True)
         col.prop(s, "light_gain", slider=True)
         rig = lights.bank_rig(scene, s.light_rig)
@@ -286,7 +290,9 @@ class AUTEUR_PT_lights(bpy.types.Panel):
             sub = col.row(align=True)
             sub.active = s.solo
             sub.prop(rig, "ambient", slider=True)
-        layout.prop(s, "solo")
+        row = layout.row(align=True)
+        row.prop(s, "solo")
+        row.prop(s, "sharp_shadows")
 
 
 class AUTEUR_PT_light_rigs(bpy.types.Panel):
@@ -381,46 +387,11 @@ class AUTEUR_PT_light_edit(bpy.types.Panel):
             layout.label(text="Unsaved: switching rigs drops these changes", icon="ERROR")
 
 
-class AUTEUR_PT_ditherling(bpy.types.Panel):
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Auteur"
-    bl_label = "Ditherling Link"
-    bl_parent_id = "AUTEUR_PT_main"
-
-    def draw(self, context):
-        layout = self.layout
-        s = context.scene.auteur_link
-        on = ditherlink.live.active
-        row = layout.row(align=True)
-        row.scale_y = 1.4
-        row.operator("auteur.ditherling_live", text="Stop Live Link" if on else "Live Link to Ditherling",
-                     icon="PAUSE" if on else "LINKED", depress=on)
-        row.operator("auteur.open_ditherling", text="", icon="URL")
-        if on:
-            box = layout.box()
-            box.label(text=f"Writing {bpy.path.basename(ditherlink.live.path)}  ({ditherlink.live.writes} updates)",
-                      icon="IMAGE_DATA")
-            box.label(text="In Ditherling: Live link > pick it (path copied)", icon="INFO")
-            if ditherlink.live.paused:
-                box.label(text=f"Paused {ditherlink.live.paused}", icon="PAUSE")
-            elif ditherlink.live.capture_ms > 150:
-                box.label(text=f"Each update costs {ditherlink.live.capture_ms:.0f} ms of Blender's time", icon="TIME")
-            if ditherlink.live.error:
-                box.label(text=ditherlink.live.error, icon="ERROR")
-        col = layout.column(align=True)
-        col.prop(s, "live_path", text="")
-        col.prop(s, "interval")
-        col.prop(s, "mute_style")
-        layout.operator("auteur.render_for_ditherling", icon="RENDER_ANIMATION")
-
-
 class AUTEUR_PT_style(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Auteur"
     bl_label = "Style"
-    bl_parent_id = "AUTEUR_PT_main"
 
     def draw_header(self, context):
         self.layout.prop(context.scene.auteur_style, "enabled", text="")
@@ -431,7 +402,8 @@ class AUTEUR_PT_style(bpy.types.Panel):
         node = style.group_node(context.scene)
         layout.operator("auteur.style_setup", icon="NODE_COMPOSITING")
         row = layout.row(align=True)
-        row.operator("auteur.hand_tone", icon="BRUSH_DATA")
+        row.operator("auteur.hand_tone", text="Hand Tone", icon="BRUSH_DATA").look = "HAND"
+        row.operator("auteur.hand_tone", text="Comic Tone", icon="IMAGE_RGB").look = "COMIC"
         row.operator("auteur.hand_restore", text="", icon="LOOP_BACK")
         layout.operator("auteur.pixel_glass", icon="MATSHADERBALL")
         if node is None:
@@ -457,11 +429,57 @@ class AUTEUR_PT_style(bpy.types.Panel):
         col.prop(st, "gamma")
         col.prop(st, "invert", toggle=True)
         body.prop(st, "solid_bg")
+        box = body.box()
+        box.prop(st, "lines", icon="MOD_LINEART")
+        if st.lines:
+            col = box.column(align=True)
+            col.prop(st, "line_width")
+            col.prop(st, "line_depth")
+            col.prop(st, "line_crease")
+        mods = style.lineart_modifiers(context.scene)
+        if mods:
+            shown = any(m.show_viewport for _o, m in mods)
+            box.operator("auteur.lineart_viewport", depress=shown, icon="HIDE_OFF" if shown else "HIDE_ON",
+                         text="Line Art in Viewport (slow)" if shown else "Line Art: render only")
 
 
-classes = (AUTEUR_PT_main, AUTEUR_PT_performance, AUTEUR_PT_face, AUTEUR_PT_body, AUTEUR_PT_shots,
-           AUTEUR_UL_light_rigs, AUTEUR_MT_light_library, AUTEUR_PT_lights, AUTEUR_PT_light_rigs,
-           AUTEUR_PT_light_edit, AUTEUR_PT_style, AUTEUR_PT_ditherling)
+class AUTEUR_PT_moves(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auteur"
+    bl_label = "Camera Moves"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.camera is not None or bool(shots.shot_cameras(context.scene))
+
+    def draw(self, context):
+        from . import moves
+        layout = self.layout
+        scene = context.scene
+        s = scene.auteur_shots
+        row = layout.row(align=True)
+        row.prop(s, "move_frames")
+        row.prop(s, "move_strength")
+        layout.label(text=f"Adds at frame {scene.frame_current}, in this cut. Live Cuts: arrows, Z X C V...",
+                     icon="INFO")
+        grid = layout.grid_flow(columns=2, even_columns=True, align=True)
+        for name in moves.MOVES:
+            grid.operator("auteur.camera_move", text=name).move = name
+        cam, active = moves.current(scene, scene.frame_current)
+        if active:
+            col = layout.column(align=True)
+            for start, name, frames, amt in active:
+                col.label(text=f"{start}: {name}" + (f"  {frames}f" if frames else "") + f"  x{amt:g}",
+                          icon="CON_CAMERASOLVER")
+            layout.operator("auteur.moves_clear", icon="X")
+
+
+# Top-level panels, each its own collapsible box in the Auteur tab (registration order = order shown).
+classes = (AUTEUR_PT_main, AUTEUR_PT_face, AUTEUR_PT_body, AUTEUR_PT_shots,
+           AUTEUR_PT_moves, AUTEUR_UL_light_rigs, AUTEUR_MT_light_library, AUTEUR_PT_lights,
+           AUTEUR_PT_light_rigs, AUTEUR_PT_light_edit, AUTEUR_PT_style)
 
 
 def register():

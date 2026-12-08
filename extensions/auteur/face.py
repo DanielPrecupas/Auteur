@@ -791,10 +791,34 @@ def use_take(gui, action, play=False):
     shots.set_active_take(scene, action)  # its own camera/light cuts come with it
     start, end = (int(round(v)) for v in action.frame_range)
     scene.frame_start, scene.frame_end = start, end
-    stepping.apply(scene)
+    if scene.auteur_acting.on:
+        apply_acting(scene)  # the take plays with the film's acting style
+    else:
+        stepping.apply(scene)
     scene.frame_set(start)
     if play and bpy.context.screen and not bpy.context.screen.is_animation_playing:
         bpy.ops.screen.animation_play()
+
+
+def apply_acting(scene=None):
+    """Stylize (Acting on) or un-stylize the loaded take on every face board: the face and its
+    head turns together. Returns how many boards changed."""
+    scene = bpy.context.scene if scene is None else scene
+    on = scene.auteur_acting.on
+    n = 0
+    for gui in [o for o in scene.objects if is_face_board(o)]:
+        if gui.animation_data is None or gui.animation_data.action is None:
+            continue  # live or nothing loaded
+        rig = head_rig(gui)
+        for obj in [gui] + ([rig] if rig and rig.animation_data and rig.animation_data.action else []):
+            try:
+                performance.stylize(obj, scene.auteur_acting) if on else performance.show_raw(obj)
+            except RuntimeError as e:
+                print("Auteur acting:", e)
+        n += 1
+    from . import stepping
+    stepping.apply(scene)
+    return n
 
 
 class AUTEUR_OT_face_take(bpy.types.Operator):

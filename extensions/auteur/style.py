@@ -14,7 +14,7 @@ import numpy as np
 from bpy.app.handlers import persistent
 
 GROUP_NAME = "Auteur Style"
-GROUP_VERSION = 5
+GROUP_VERSION = 6
 THRESHOLD_NAME = "Auteur Threshold"
 NODE_NAME = "Auteur Style"
 
@@ -34,6 +34,8 @@ ALGOS = (
     ("dot16", "Halftone dots 16×16", "Big pop-art dots on a 45° screen"),
     ("lines", "Line screen", "Horizontal lines that thicken in the shadows, like an engraving"),
     ("diag", "Diagonal lines", "Lines at 45° that thicken with darkness"),
+    ("hatch", "Cross-hatch", "Pen hatching: diagonal strokes, crossed by a second set in the shadows"),
+    ("sketch", "Sketch lines", "Uneven, wobbly pencil strokes that cross in the darks. Hand-drawn"),
     ("blue", "Blue noise", "No visible pattern and no crawl between frames. Best for animation"),
     ("white", "White noise", "Random thresholds. Grainy, analog, a bit dirty"),
     ("threshold", "Threshold", "No dithering. Each pixel snaps to the nearest tone"),
@@ -164,11 +166,21 @@ _MAPS = {
     "dot16": lambda: rank_map(16, lambda u, v: np.cos(2 * np.pi * u) * np.cos(2 * np.pi * v)),
     "lines": lambda: rank_map(8, lambda u, v: np.abs(v - 0.5)),
     "diag": lambda: rank_map(8, lambda u, v: np.abs(((u + v) % 1) - 0.5)),
+    "hatch": lambda: rank_map(16, lambda u, v: _crossed((u + v) * 2, (u - v) * 2)),
+    "sketch": lambda: rank_map(32, lambda u, v: _crossed(
+        2 * u + 3 * v + 0.09 * np.sin(2 * np.pi * (3 * u - 2 * v)) + 0.05 * np.sin(2 * np.pi * (6 * u - 4 * v)),
+        3 * u - 2 * v + 0.11 * np.sin(2 * np.pi * (2 * u + 3 * v)))),
     "blue": lambda: blue_noise(64),
     "white": lambda: white_noise(256),
     "threshold": lambda: np.full((1, 1), 0.5),
 }
 _map_cache = {}
+
+
+def _crossed(a, b, start=0.22):
+    """Rank key for hatching: strokes along ``a`` darken first, strokes along ``b`` join in the darks."""
+    da, db = np.abs((a % 1) - 0.5), np.abs((b % 1) - 0.5)
+    return np.minimum(da, db + start)
 
 
 def threshold_map(algo):
@@ -254,10 +266,13 @@ def build_group(ng):
     iface.new_socket("Image", in_out="INPUT", socket_type="NodeSocketColor")
     params = (("Steps", 1.0), ("Strength", 1.0), ("Bright", 0.0), ("Contrast", 1.0), ("Gamma", 1.0),
               ("Invert", 0.0), ("Palette", 1.0), ("AgX", 1.0), ("Pixel", 1.0), ("Tile", 4.0),
-              ("Render Width", 1920.0))
+              ("Render Width", 1920.0), ("Lines", 0.0), ("Line Width", 1.0), ("Line Depth", 1.0),
+              ("Line Crease", 1.0), ("Depth", 1e4))
     for name, val in params:
         iface.new_socket(name, in_out="INPUT", socket_type="NodeSocketFloat").default_value = val
     iface.new_socket("Background", in_out="INPUT", socket_type="NodeSocketColor").default_value = (0, 0, 0, 1)
+    iface.new_socket("Normal", in_out="INPUT", socket_type="NodeSocketVector")
+    iface.new_socket("Line Color", in_out="INPUT", socket_type="NodeSocketColor").default_value = (0, 0, 0, 1)
     iface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
     ng["auteur_version"] = GROUP_VERSION
 
@@ -389,7 +404,39 @@ def build_group(ng):
     link(math("GREATER_THAN", alpha.outputs["Alpha"], 0.5), solid.inputs[0])
     link(g["Background"], sa)
     link(next(s for s in out.outputs if s.type == "RGBA"), sb)
-    link(next(s for s in solid.outputs if s.type == "RGBA"), gout.inputs["Image"])
+
+    # Ink lines from the Depth and Normal passes: a few GPU filters per frame, so they cost almost
+    # nothing next to Line Art (which re-traces every edge of the scene on every change).
+    def sobel(x, row):
+        f = place(n.new("CompositorNodeFilter"), row)
+        f.inputs["Type"].default_value = "Sobel"
+        link(x, f.inputs["Image"])
+        return f.outputs["Image"]
+
+    z = math("MINIMUM", g["Depth"], 1e4)
+    jump = math("DIVIDE", sobel(z, 4), math("MAXIMUM", z, 1e-4))  # depth step, relative to distance
+    depth_edge = math("MULTIPLY", jump, math("MULTIPLY", g["Line Depth"], 8.0))
+    nlen = place(n.new("ShaderNodeVectorMath"), 5)
+    nlen.operation = "LENGTH"
+    link(sobel(g["Normal"], 5), nlen.inputs[0])
+    crease_edge = math("MULTIPLY", nlen.outputs["Value"], math("MULTIPLY", g["Line Crease"], 0.8))
+    edge = math("MULTIPLY", math("GREATER_THAN", math("MAXIMUM", depth_edge, crease_edge), 1.0), g["Lines"])
+    # Thick enough to survive pixelation: Line Width art pixels.
+    grow = place(n.new("CompositorNodeDilateErode"), 4)
+    link(edge, grow.inputs["Mask"])
+    link(math("MAXIMUM", math("ROUND", math("DIVIDE", math("SUBTRACT", math("MULTIPLY", g["Line Width"], block), 1.0),
+                                                       2.0)), 0.0), grow.inputs["Size"])
+    lpix = place(n.new("CompositorNodePixelate"), 4)
+    link(grow.outputs["Mask"], lpix.inputs["Color"])
+    link(block, lpix.inputs["Size"])
+    inked = place(n.new("ShaderNodeMix"))
+    inked.name = "Ink Lines"
+    inked.data_type = "RGBA"
+    ia, ib = (next(s for s in inked.inputs if s.name == k and s.type == "RGBA") for k in ("A", "B"))
+    link(math("GREATER_THAN", lpix.outputs["Color"], 0.5), inked.inputs[0])
+    link(next(s for s in solid.outputs if s.type == "RGBA"), ia)
+    link(g["Line Color"], ib)
+    link(next(s for s in inked.outputs if s.type == "RGBA"), gout.inputs["Image"])
     place(gout)
     gin.location = (-220, 0)
     return ng
@@ -467,6 +514,13 @@ def sync(scene):
     i["AgX"].default_value = 1.0 if st.tonemap == "AGX" else 0.0
     ramp = ng.nodes["Palette"].color_ramp
     i["Background"].default_value = tuple(ramp.elements[0].color) if st.mono else (0, 0, 0, 1)
+    i["Line Color"].default_value = i["Background"].default_value  # the palette's darkest ink
+    i["Lines"].default_value = 1.0 if st.lines else 0.0
+    i["Line Width"].default_value = st.line_width
+    i["Line Depth"].default_value = st.line_depth
+    i["Line Crease"].default_value = st.line_crease
+    if st.lines:
+        _passes(scene, node)
     if st.solid_bg:
         scene.render.film_transparent = True  # world still lights the scene, just isn't drawn
     node.mute = not st.enabled
@@ -507,6 +561,26 @@ def setup(scene):
     _wire(tree, node)
     sync(scene)
     return node
+
+
+def _passes(scene, node):
+    """Depth + Normal passes on, linked into the group (viewport and render)."""
+    for vl in scene.view_layers:
+        if not (vl.use_pass_z and vl.use_pass_normal):
+            vl.use_pass_z = vl.use_pass_normal = True
+    tree = comp_tree(scene)
+    rl = next((x for x in tree.nodes if x.type == "R_LAYERS"), None)
+    if rl is None:
+        return
+    for src, dst in (("Depth", "Depth"), ("Normal", "Normal")):
+        out = rl.outputs.get(src)
+        if out is not None and not node.inputs[dst].is_linked:
+            tree.links.new(out, node.inputs[dst])
+
+
+def lineart_modifiers(scene):
+    return [(o, m) for o in scene.objects for m in getattr(o, "modifiers", ())
+            if m.type in {"LINEART", "GREASE_PENCIL_LINEART"}]
 
 
 def _wire(tree, node):
@@ -600,10 +674,39 @@ class AuteurStyleSettings(bpy.types.PropertyGroup):
     solid_bg: bpy.props.BoolProperty(
         name="Solid Background", default=True, update=_solid_update,
         description="Fill the background with the palette's darkest color instead of dithering the sky/world")
+    lines: bpy.props.BoolProperty(
+        name="Ink Lines", default=False, update=_update,
+        description="Outlines and creases drawn by the compositor from the Depth and Normal passes. "
+                    "Real time, unlike Line Art")
+    line_width: bpy.props.FloatProperty(
+        name="Width", default=1.0, min=0.5, soft_max=4.0, update=_update, description="Line width in art pixels")
+    line_depth: bpy.props.FloatProperty(
+        name="Outlines", default=1.0, min=0.0, soft_max=4.0, update=_update,
+        description="How readily depth steps (silhouettes, overlaps) become lines")
+    line_crease: bpy.props.FloatProperty(
+        name="Creases", default=1.0, min=0.0, soft_max=4.0, update=_update,
+        description="How readily sharp folds (lips, eyelids, cloth folds) become lines")
     tonemap: bpy.props.EnumProperty(
         name="Tone Map", update=_update, default="AGX",
         items=[("AGX", "AgX", "Soft highlight roll-off before dithering (Blender's default look)"),
                ("SRGB", "sRGB", "Plain sRGB: punchier, highlights clip")])
+
+
+class AUTEUR_OT_lineart_viewport(bpy.types.Operator):
+    bl_idname = "auteur.lineart_viewport"
+    bl_label = "Line Art in Viewport"
+    bl_description = ("Show or hide Line Art modifiers in the viewport (render keeps them). Line Art re-traces "
+                      "the whole scene on every change; Ink Lines give a real-time outline instead")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        mods = lineart_modifiers(context.scene)
+        if not mods:
+            return {"CANCELLED"}
+        show = not any(m.show_viewport for _o, m in mods)
+        for _o, m in mods:
+            m.show_viewport = show
+        return {"FINISHED"}
 
 
 class AUTEUR_OT_style_setup(bpy.types.Operator):
@@ -735,7 +838,7 @@ class AUTEUR_OT_pixel_glass(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (AuteurStyleSettings, AUTEUR_OT_style_setup, AUTEUR_OT_pixel_glass)
+classes = (AuteurStyleSettings, AUTEUR_OT_style_setup, AUTEUR_OT_lineart_viewport, AUTEUR_OT_pixel_glass)
 
 
 def register():

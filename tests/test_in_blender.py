@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 
+import json
 import bpy
 import numpy as np
 
@@ -57,7 +58,7 @@ QUAT = 'pose.bones["arm"].rotation_quaternion'
 
 
 def settings(obj, **kw):
-    s = obj.auteur_perf
+    s = bpy.context.scene.auteur_acting
     s.smooth, s.exaggerate, s.pose_to_pose = 0.0, 1.0, False
     for k, v in kw.items():
         setattr(s, k, v)
@@ -352,6 +353,29 @@ def test_live_link_face_csv_drives_face_board():
     assert performance.is_stylized(obj.animation_data.action)
 
 
+def test_acting_stylizes_loaded_take_face_and_head_and_turns_off():
+    obj = make_face_board()
+    take, _n, _k = face.import_take(obj, write_llf_csv())
+    scene = bpy.context.scene
+    ac = scene.auteur_acting
+    ac.smooth, ac.exaggerate = 2.0, 1.4
+    face.use_take(obj, take)
+    assert obj.animation_data.action == take  # Acting off: raw
+    ac.on = True
+    from auteur import performance as perf
+    assert bpy.app.timers.is_registered(perf._restyle)  # debounced re-stylize is queued
+    assert face.apply_acting(scene) == 1
+    styl = obj.animation_data.action
+    assert perf.is_stylized(styl) and styl.name == take.name + perf.SUFFIX
+    face.use_take(obj, take)  # loading a take with Acting on plays it stylized
+    assert perf.is_stylized(obj.animation_data.action)
+    assert len(face.face_takes(obj)) == 1  # the stylized copy is not a take of its own
+    ac.on = False
+    face.apply_acting(scene)
+    assert obj.animation_data.action == take
+    bpy.app.timers.unregister(perf._restyle)
+
+
 def test_live_link_face_mirror_swaps_sides():
     obj = make_face_board()
     face.import_take(obj, write_llf_csv(), mirror=True)
@@ -627,8 +651,8 @@ def _chain_armature(name, bones):
     return obj
 
 
-def test_props_stick_to_head_or_chest_and_link_pauses_while_recording():
-    from auteur import body, ditherlink, face as face_mod
+def test_props_stick_to_head_or_chest():
+    from auteur import body
     from mathutils import Vector
     bpy.ops.wm.read_factory_settings(use_empty=True)
     auteur.register()
@@ -656,14 +680,6 @@ def test_props_stick_to_head_or_chest_and_link_pauses_while_recording():
     assert hat.matrix_world.translation.x > 0.99 and abs(hat.matrix_world.translation.y) > 0.1  # rides the head
     assert (poncho.matrix_world.translation - Vector((1, 0, 1.3))).length < 1e-5  # body only
 
-    # The Ditherling link never captures while a take records (a capture freezes Blender).
-    ditherlink.live.active, ditherlink.live.dirty = True, True
-    face_mod.live.recording = True
-    try:
-        assert ditherlink._tick() == bpy.context.scene.auteur_link.interval
-        assert ditherlink.live.paused and ditherlink.live.dirty  # still owed an update
-    finally:
-        face_mod.live.recording, ditherlink.live.active = False, False
 
 
 def test_attach_head_rides_chest_and_hides_body_head():
@@ -860,6 +876,272 @@ def test_hand_tone_flat_bands_and_restore():
     assert handtone.restore([ball]) == 1 and ball.material_slots[0].material == face_mat
 
 
+def _toon_ball_scene(name):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x, scene.render.resolution_y = 96, 96
+    scene.eevee.taa_render_samples = 4
+    scene.view_settings.view_transform = "Standard"
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=1)
+    ball = bpy.context.active_object
+    bpy.ops.object.shade_smooth()
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    ball.data.materials.append(mat)
+    sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
+    sun.data.energy = 4.0
+    sun.rotation_euler = (0.9, 0.0, 0.9)
+    scene.collection.objects.link(sun)
+    cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+    cam.location, cam.rotation_euler = (0, -5, 0), (math.pi / 2, 0, 0)
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    scene.render.filepath = os.path.join(tempfile.mkdtemp(), "ball.png")
+    return scene, ball, mat
+
+
+def _render(scene, size=96, alpha=False):
+    bpy.ops.render.render(write_still=True)
+    img = bpy.data.images.load(scene.render.filepath, check_existing=False)
+    px = np.array(img.pixels[:]).reshape(size, size, 4)
+    bpy.data.images.remove(img)
+    return px if alpha else px[..., :3]
+
+
+def test_comic_tone_is_two_tone_print_and_switches_looks():
+    from auteur import handtone
+    scene, ball, mat = _toon_ball_scene("Cloak")
+    bpy.data.objects["Sun"].rotation_euler = (0, math.radians(80), 0)  # side light: half paint, half ink
+    scene.render.film_transparent = True  # alpha tells the ball from the background (both may be black)
+    assert handtone.apply([ball], "COMIC") == 1
+    comic = ball.material_slots[0].material
+    assert comic.name == "Cloak (Comic)" and comic["auteur_look"] == "COMIC"
+    assert any(n.type == "GROUP" and n.node_tree.name == handtone.COMIC_GROUP for n in comic.node_tree.nodes)
+    assert handtone.apply([ball], "COMIC") == 0
+
+    px = _render(scene, alpha=True)
+    on = px[..., 3] > 0.99
+    px = px[..., :3]
+    red = on & (px[..., 0] > 0.3) & (px[..., 1] < 0.1)  # paint, mottled but red
+    ink = on & (px.max(-1) < 0.06)
+    lit_or_ink = (red | ink)[on]
+    assert red.sum() > 300 and ink.sum() > 200, (red.sum(), ink.sum())  # both sides of the cut
+    assert lit_or_ink.mean() > 0.97, lit_or_ink.mean()  # nothing in between: a print, not a gradient
+
+    # Hatching draws ink strokes into the lit side near the cut.
+    grp = next(n for n in comic.node_tree.nodes if n.type == "GROUP")
+    grp.inputs["Hatch"].default_value = 0.6
+    grp.inputs["Hatch Density"].default_value = 15.0  # strokes a few pixels apart at this tiny size
+    hatched = _render(scene, alpha=True)[..., :3]
+    ink_h = (hatched.max(-1) < 0.06) & on
+    assert ink_h.sum() > ink.sum() + 40, (ink_h.sum(), ink.sum())
+
+    assert handtone.apply([ball], "HAND") == 1  # switch looks from the original
+    assert ball.material_slots[0].material.name == "Cloak (Hand)"
+    assert handtone.restore([ball]) == 1 and ball.material_slots[0].material == mat
+
+
+def test_style_ink_lines_and_hatch_patterns():
+    for algo, n in (("hatch", 16), ("sketch", 32)):
+        m = style.threshold_map(algo)
+        assert m.shape == (n, n) and len(np.unique(m)) == n * n and 0 < m.min() < m.max() < 1, algo
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x = scene.render.resolution_y = 96
+    scene.render.resolution_percentage = 100
+    scene.eevee.taa_render_samples = 1
+    white = bpy.data.materials.new("white")
+    white.use_nodes = True
+    bsdf = next(n for n in white.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf.inputs["Emission Color"].default_value = (1, 1, 1, 1)
+    bsdf.inputs["Emission Strength"].default_value = 3.0
+    bpy.ops.mesh.primitive_plane_add(size=20, location=(0, 4, 0), rotation=(math.pi / 2, 0, 0))
+    bpy.context.object.data.materials.append(white)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=1)
+    bpy.ops.object.shade_smooth()
+    bpy.context.object.data.materials.append(white)
+    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+    scene.collection.objects.link(cam)
+    cam.location, cam.rotation_euler = (0, -6, 0), (math.pi / 2, 0, 0)
+    scene.camera = cam
+    scene.render.filepath = os.path.join(tempfile.mkdtemp(), "lines.png")
+    style.setup(scene)
+    st = scene.auteur_style
+    st.preset = "mono"
+    st.algo = "threshold"
+    st.pixel_size = 1
+    plain = _render(scene)
+    assert (plain.mean(-1) < 0.5).sum() < 5, (plain.mean(-1) < 0.5).sum()  # white on white: nothing drawn
+
+    st.lines = True
+    assert scene.view_layers[0].use_pass_z and style.group_node(scene).inputs["Depth"].is_linked
+    inked = _render(scene)
+    dark = inked.mean(-1) < 0.5
+    ys, xs = np.nonzero(dark)
+    assert len(ys) > 60, len(ys)
+    # The sphere's outline: dark pixels sit on a ring, not over its face or the wall.
+    r = np.hypot(xs - 47.5, ys - 47.5)
+    assert r.std() < 3 and 8 < r.mean() < 40, (r.mean(), r.std())
+
+
+def test_make_cut_commits_previewed_angle_without_playback():
+    from auteur import lights, shots
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    rig = _chain_armature("Actor", [
+        ("spine", (0, 0, 1.0), (0, 0, 1.4), None),
+        ("head", (0, 0, 1.5), (0, 0, 1.75), "spine"),
+    ])
+    bpy.ops.object.select_all(action="DESELECT")
+    rig.select_set(True)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.auteur.shots_build()
+    take = bpy.data.actions.new("Actor_FaceTake_01")
+    shots.set_active_take(scene, take, load=False)
+    cam = {c["auteur_shot"]: c for c in shots.shot_cameras(scene)}
+    shots.cut_to(scene, "1", frame=1)
+
+    # Paused at 46: previewing angles saves nothing; Make Cut keeps the last one tried.
+    scene.frame_set(46)
+    for key in ("3", "5", "2"):
+        assert bpy.ops.auteur.shot_cut(key=key) == {"FINISHED"}
+    assert [m.frame for m in shots.edit_markers(scene)] == [1]
+    assert bpy.ops.auteur.make_cut() == {"FINISHED"}
+    marks = {m.frame: m.camera for m in shots.edit_markers(scene, "cam")}
+    assert marks == {1: cam["1"], 46: cam["2"]}, marks
+    assert json.loads(take[shots.EDIT_KEY])[-1] == [46, cam["2"].name, cam["2"].name]  # saved in the take
+
+    # Changing your mind at the same frame replaces the cut, never stacks it.
+    shots.cut_to(scene, "4")
+    shots.make_cut(scene)
+    assert [(m.frame, m.camera) for m in shots.edit_markers(scene, "cam")] == [(1, cam["1"]), (46, cam["4"])]
+    scene.frame_set(60)
+    assert scene.camera == cam["4"]
+
+    # A previewed light rig is cut with it; an unchanged one isn't.
+    rig_name = lights.bank(scene)[0][0]
+    assert shots.light_to(scene, rig_name)
+    shots.make_cut(scene, 60)
+    assert [m.name for m in shots.edit_markers(scene, "light")] == [shots.LIGHT_PREFIX + rig_name]
+    shots.make_cut(scene, 70)
+    assert len(shots.edit_markers(scene, "light")) == 1
+
+    # Re-light after the fact, paused: the shot under the playhead, then the whole take.
+    for m in shots.edit_markers(scene, "light"):
+        scene.timeline_markers.remove(m)
+    bank = [n for n, _s, _a in lights.bank(scene)]
+    shots.relight(scene, bank[0], "TAKE")
+    shots.cut_to(scene, "6", frame=80)
+    scene.frame_set(50)
+    start, end = shots.shot_span(scene)
+    assert start == 46 and end == 60  # cuts at 1, 46, 60, 70, 80
+    shots.light_to(scene, bank[1])  # preview only
+    assert shots.edit_rig(scene) == bank[0]
+    shots.relight(scene, bank[1], "SHOT")
+    lit = {m.frame: m.name[len(shots.LIGHT_PREFIX):] for m in shots.edit_markers(scene, "light")}
+    assert lit == {1: bank[0], 46: bank[1], 60: bank[0]}, lit
+    for f, want in ((10, bank[0]), (55, bank[1]), (90, bank[0])):
+        scene.frame_set(f)
+        assert scene.auteur_shots.light_rig == want, (f, scene.auteur_shots.light_rig)
+    shots.relight(scene, bank[2], "TAKE")
+    assert [m.name for m in shots.edit_markers(scene, "light")] == [shots.LIGHT_PREFIX + bank[2]]
+    scene.frame_set(90)
+    assert scene.auteur_shots.light_rig == bank[2]
+    assert bank[2] in json.loads(take[shots.EDIT_KEY])[0][1]
+
+    # Remove Cut at the playhead: the shot before carries on.
+    scene.frame_set(46)
+    assert shots.cut_at(scene, 46) is not None
+    assert bpy.ops.auteur.remove_cut() == {"FINISHED"}
+    assert shots.cut_at(scene, 46) is None and scene.camera == cam["1"]
+
+
+def test_camera_moves_play_in_their_cut_and_never_leak():
+    from auteur import moves, shots
+    from mathutils import Vector
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    auteur.register()
+    scene = bpy.context.scene
+    scene.render.fps = 24
+    rig = _chain_armature("Actor", [
+        ("spine", (0, 0, 1.0), (0, 0, 1.4), None),
+        ("head", (0, 0, 1.5), (0, 0, 1.75), "spine"),
+    ])
+    bpy.ops.object.select_all(action="DESELECT")
+    rig.select_set(True)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.auteur.shots_build()
+    cam2 = next(c for c in shots.shot_cameras(scene) if c["auteur_shot"] == "2")
+    shots.cut_to(scene, "2", frame=10)
+    shots.cut_to(scene, "4", frame=100)
+    shots.cut_to(scene, "2", frame=200)
+    home, lens = cam2.location.copy(), cam2.data.lens
+
+    assert moves.parse(moves.label("Push In", 20, 1.5)) == ("Push In", 20, 1.5)
+    assert moves.parse("Move: Handheld x2") == ("Handheld", 0, 2.0) and moves.parse("Move: Nope") is None
+
+    scene.frame_set(10)
+    scene.auteur_shots.move_frames = 20
+    assert bpy.ops.auteur.camera_move(move="Push In") == {"FINISHED"}
+    scene.frame_set(40)
+    scene.auteur_shots.move_frames = 0
+    bpy.ops.auteur.camera_move(move="Zoom In")
+    assert [m.name for m in moves.move_markers(scene)] == ["Move: Push In 20f x1", "Move: Zoom In 36f x1"]
+
+    scene.frame_set(10)
+    assert (cam2.location - home).length < 1e-5 and abs(cam2.data.lens - lens) < 1e-5  # starts on its framing
+    scene.frame_set(20)
+    half = home.length - cam2.location.length
+    scene.frame_set(35)
+    assert abs(home.length - cam2.location.length - 0.35 * home.length) < 1e-4  # a third of the way in, held
+    assert 0 < half < 0.35 * home.length
+    assert abs(cam2.data.lens - lens) < 1e-5
+    scene.frame_set(90)
+    assert abs(cam2.data.lens - lens * 1.6) < 1e-3, cam2.data.lens
+
+    # The next cut uses another camera; back on shot 2 later, it starts clean (no keyframes, no leak).
+    scene.frame_set(150)
+    assert moves.BASE not in cam2 and (cam2.location - home).length < 1e-5 and abs(cam2.data.lens - lens) < 1e-5
+    scene.frame_set(210)
+    assert (cam2.location - home).length < 1e-5 and cam2.animation_data is None
+
+    # Dolly zoom: the subject keeps its size (lens / distance constant) while the camera moves.
+    scene.frame_set(200)
+    bpy.ops.auteur.camera_move(move="Dolly Zoom")
+    scene.frame_set(230)
+    assert cam2.location.length < home.length * 0.9
+    assert abs(cam2.data.lens / cam2.location.length - lens / home.length) < 1e-3 * lens / home.length
+    # Pan turns the view on the spot.
+    bpy.ops.auteur.moves_clear()
+    assert not moves.current(scene, 230)[1] and (cam2.location - home).length < 1e-5
+    bpy.ops.auteur.camera_move(move="Pan Left")
+    scene.frame_set(300)
+    fwd = cam2.matrix_basis.to_3x3() @ Vector((0, 0, -1))
+    assert (cam2.location - home).length < 1e-5 and math.degrees(fwd.angle(-home.normalized())) > 20
+
+    # Moves are part of the take's edit.
+    take = bpy.data.actions.new("Actor_FaceTake_01")
+    shots.save_edit(scene, take)
+    shots.clear_cuts(scene)
+    assert not moves.move_markers(scene)
+    shots.load_edit(scene, take)
+    assert len(moves.move_markers(scene)) == 3
+
+    # On 2s with "Step Cameras Too", moves hold on the cadence.
+    scene.auteur_step.cameras = True
+    scene.auteur_step.on = "2"
+    scene.frame_set(203)
+    a = cam2.matrix_basis.copy()
+    scene.frame_set(202)
+    assert (cam2.matrix_basis.translation - a.translation).length < 1e-6
+
+
 def test_pixel_glass_is_clean_see_through_at_one_sample():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     auteur.register()
@@ -1009,6 +1291,45 @@ def test_light_rigs_library_bank_tweak_and_angles():
     assert abs(bg.inputs["Strength"].default_value - 2.0 * lights.LIBRARY_AMBIENT["Three-Point"]) < 1e-4
     shots.light_to(scene, "Noir")  # each rig sets its own ambient, from the world's own strength
     assert abs(bg.inputs["Strength"].default_value - 2.0 * lights.LIBRARY_AMBIENT["Noir"]) < 1e-4
+    # Sharp Shadows (default): pin-point source, unfiltered shadow map; off: the rig's own soft size.
+    noir_key = next(sp for sp in lights.LIBRARY_RIGS["Noir"] if sp["role"] == "Key")
+    k = lights.pool()["Key"].data
+    assert scene.auteur_shots.sharp_shadows
+    assert k.shadow_soft_size <= lights.SHARP_SIZE and k.shadow_filter_radius == 0.0
+    assert next(sp for sp in lights.capture(scene) if sp["role"] == "Key")["size"] == round(noir_key["size"], 3)
+    scene.auteur_shots.sharp_shadows = False
+    assert abs(k.shadow_soft_size - noir_key["size"]) < 1e-6 and k.shadow_filter_radius == 1.0
+    scene.auteur_shots.sharp_shadows = True
+    assert k.shadow_soft_size <= lights.SHARP_SIZE
+    # Area-light rigs stay lit when sharp (EEVEE blacks out area lights under ~7 mm).
+    shots.light_to(scene, "Three-Point")
+    assert all(o.data.size >= lights.SHARP_AREA - 1e-6 for o in lights.pool().values()
+               if not o.hide_render and o.data.type == "AREA")
+    head = bpy.data.objects.new("Head", bpy.data.meshes.new("Head"))
+    import bmesh
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=12, radius=0.3)
+    bm.to_mesh(head.data)
+    bm.free()
+    head.location = eyes.matrix_world.translation
+    scene.collection.objects.link(head)
+    cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+    scene.collection.objects.link(cam)
+    cam.location = head.location + Vector((0, -2.0, 0))
+    cam.rotation_euler = (math.pi / 2, 0, 0)
+    scene.camera = cam
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x = scene.render.resolution_y = 48
+    scene.render.resolution_percentage = 100
+    scene.eevee.taa_render_samples = 4
+    scene.render.filepath = os.path.join(tempfile.mkdtemp(), "lit.png")
+    bright = {}
+    for sharp in (False, True):
+        scene.auteur_shots.sharp_shadows = sharp
+        px = _render(scene, size=48)
+        bright[sharp] = float(np.percentile(px[..., :3].mean(-1), 95))
+    assert bright[True] > 0.5 * bright[False] > 0.01, bright
+    head.hide_render = True
     shots.light_to(scene, lights.OFF)
     assert bg.inputs["Strength"].default_value == 2.0
     assert not sun.hide_render and all(o.hide_render for o in lights.pool().values())  # ...until it's off
@@ -1112,54 +1433,12 @@ def test_shot_edit_per_take_punch_in_and_delete():
     assert bpy.data.actions.get("Ada_face_gui_FaceTake_01") is not None
 
 
-def test_ditherling_link_paths_clip_and_restore():
-    from auteur import ditherlink
-    bpy.ops.wm.read_factory_settings(use_empty=False)
-    auteur.register()
-    scene = bpy.context.scene
-    folder = tempfile.mkdtemp()
-    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "Shot.blend"))
-    assert ditherlink.live_path(scene) == os.path.join(folder, "Shot.live.png")
-    scene.auteur_link.live_path = os.path.join(folder, "mine")  # no extension: Ditherling's picker wants images
-    assert ditherlink.live_path(scene) == os.path.join(folder, "mine.png")
-    scene.auteur_link.live_path = folder + os.sep
-    assert ditherlink.live_path(scene) == os.path.join(folder, "auteur.live.png")
-    scene.auteur_link.live_path = os.path.join(folder, "Shot.blend", "x.png")  # "folder" is a file: unwritable
-    assert not ditherlink.writable(ditherlink.live_path(scene))
-    scene.auteur_link.live_path = ""
-
-    style.setup(scene)
-    scene.render.image_settings.file_format = "JPEG"
-    scene.render.filepath = "//my_frames_"
-    before = ditherlink.snapshot(scene)
-
-    # Live: style muted while linked, handlers on; all back after stop.
-    path = ditherlink.start(bpy.context)
-    assert path.endswith("Shot.live.png") and not scene.auteur_style.enabled
-    assert ditherlink._on_change in bpy.app.handlers.depsgraph_update_post
-    ditherlink.write_atomic(lambda tmp: open(tmp, "wb").write(b"png"), path)
-    assert open(path, "rb").read() == b"png" and not os.path.exists(path + ".tmp.png")
-    ditherlink.stop(scene)
-    assert scene.auteur_style.enabled and ditherlink._on_change not in bpy.app.handlers.depsgraph_update_post
-
-    # Final clip: a real H.264 .mp4 of 3 frames, then the user's output settings come back.
-    scene.frame_start, scene.frame_end = 1, 3
-    scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 64, 48, 100
-    scene.render.engine = "BLENDER_WORKBENCH"
-    prefix = ditherlink.prepare_clip(scene)
-    assert scene.render.image_settings.file_format == "FFMPEG" and scene.render.ffmpeg.codec == "H264"
-    assert not scene.auteur_style.enabled
-    bpy.ops.render.render(animation=True)
-    clips = [f for f in os.listdir(folder) if f.startswith("Shot_for_ditherling_") and f.endswith(".mp4")]
-    assert clips and os.path.getsize(os.path.join(folder, clips[0])) > 0, (prefix, os.listdir(folder))
-    assert ditherlink.snapshot(scene) == before, (ditherlink.snapshot(scene), before)
-    assert scene.auteur_style.enabled
-
 
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
+        only = os.environ.get("AUTEUR_TEST", "")  # e.g. AUTEUR_TEST=camera_moves: just the matching tests
+        if name.startswith("test_") and callable(fn) and only in name:
             try:
                 fn()
                 print("PASS", name)

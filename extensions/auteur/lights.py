@@ -290,8 +290,14 @@ def base_power(light):
     return light.get("auteur_power", light.energy) if light.get("auteur_flicker", 0) > 0 else light.energy
 
 
-def set_light(obj, spec, tgt, gain=1.0):
-    """Place, aim and set up one rig light from its spec."""
+SHARP_SIZE = 0.005  # metres / degrees: a pin-point source, so shadows cut like ink
+SHARP_AREA = 0.01  # EEVEE drops area lights under ~7 mm to black: the smallest safe panel
+
+
+def set_light(obj, spec, tgt, gain=1.0, sharp=False):
+    """Place, aim and set up one rig light from its spec. ``sharp``: pin-point source and no shadow
+    filtering, so blinds, windows and hats throw hard-edged shadows (the comic / noir look); the
+    spec's own size is kept on the light for when sharp goes off and for saving the rig."""
     obj.location = _turn(tgt) @ spec_loc(spec)
     _aim(obj, tgt)
     data, kind = obj.data, spec.get("type", "AREA")
@@ -301,11 +307,18 @@ def set_light(obj, spec, tgt, gain=1.0):
         data.use_temperature = False
     data.color = spec.get("color", (1.0, 1.0, 1.0))
     size = spec.get("size", 0.5)
+    data["auteur_size"] = size
+    tiny = SHARP_AREA if kind == "AREA" else SHARP_SIZE
+    if sharp:
+        size = min(size, tiny)
+    data.shadow_filter_radius = 0.0 if sharp else 1.0
+    data.shadow_maximum_resolution = 0.0002 if sharp else 0.001
     if kind == "AREA":
         data.shape = "RECTANGLE" if spec.get("size_y") else "SQUARE"
         data.size = size
         if spec.get("size_y"):
-            data.size_y = spec["size_y"]
+            data["auteur_size_y"] = spec["size_y"]
+            data.size_y = min(spec["size_y"], tiny) if sharp else spec["size_y"]
     elif kind == "SUN":
         data.angle = math.radians(size)
     else:
@@ -360,7 +373,7 @@ def apply(scene, name):
     used = set()
     for spec in specs:
         obj = light_object(scene, spec["role"], spec.get("type", "AREA"))
-        set_light(obj, spec, tgt, s.light_gain)
+        set_light(obj, spec, tgt, s.light_gain, s.sharp_shadows)
         used.add(obj)
     for obj in pool().values():
         if obj not in used:
@@ -387,14 +400,15 @@ def capture(scene):
                 "power": round(base_power(d) / gain, 2), "color": [round(c, 3) for c in d.color]}
         if d.use_temperature:
             spec["k"] = round(d.temperature)
+        sharp = scene.auteur_shots.sharp_shadows and "auteur_size" in d  # pin-pointed: keep the designed size
         if d.type == "AREA":
-            spec["size"] = round(d.size, 3)
+            spec["size"] = round(d["auteur_size"] if sharp else d.size, 3)
             if d.shape in {"RECTANGLE", "ELLIPSE"}:
-                spec["size_y"] = round(d.size_y, 3)
+                spec["size_y"] = round(d.get("auteur_size_y", d.size_y) if sharp else d.size_y, 3)
         elif d.type == "SUN":
-            spec["size"] = round(math.degrees(d.angle), 2)
+            spec["size"] = round(d["auteur_size"] if sharp else math.degrees(d.angle), 2)
         else:
-            spec["size"] = round(d.shadow_soft_size, 3)
+            spec["size"] = round(d["auteur_size"] if sharp else d.shadow_soft_size, 3)
             if d.type == "SPOT":
                 spec["spot"], spec["blend"] = round(math.degrees(d.spot_size), 1), round(d.spot_blend, 3)
         if d.get("auteur_flicker", 0) > 0:
@@ -576,7 +590,7 @@ class AUTEUR_OT_light_add(_NeedsTarget, bpy.types.Operator):
         if self.kind == "SUN":
             spec["size"] = 1.0
         obj = light_object(scene, role, self.kind)
-        set_light(obj, spec, target(), scene.auteur_shots.light_gain)
+        set_light(obj, spec, target(), scene.auteur_shots.light_gain, scene.auteur_shots.sharp_shadows)
         if scene.auteur_shots.light_rig == OFF:
             scene.auteur_shots.light_rig = ""
         for o in context.selected_objects:

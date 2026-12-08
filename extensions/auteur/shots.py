@@ -19,7 +19,7 @@ import bpy
 from bpy.app.handlers import persistent
 from mathutils import Matrix, Vector
 
-from . import face, lights
+from . import face, lights, moves
 
 CAM_COLLECTION = "Auteur Shots"
 TARGET_NAME = lights.TARGET_NAME
@@ -145,6 +145,7 @@ def build(scene, subject, front="-Y", ortho=False):
         cam.name = label
         _link_only(cam, coll)
         cam["auteur_shot"] = key
+        cam.pop(moves.BASE, None)  # refit from scratch
         data = cam.data
         data.lens, data.clip_start, data.clip_end = lens, 0.01, 200.0
         data.sensor_fit = "AUTO"
@@ -211,6 +212,8 @@ def _kind(marker, cams):
         return "cam"
     if marker.name.startswith(LIGHT_PREFIX):
         return "light"
+    if marker.name.startswith(moves.PREFIX):
+        return "move"
     return None
 
 
@@ -265,7 +268,8 @@ rec_pass = _Pass()
 
 
 def begin_pass(frame):
-    rec_pass.active, rec_pass.prev, rec_pass.cut, rec_pass.last_frame = True, {"cam": frame - 1, "light": frame - 1}, set(), frame
+    rec_pass.active, rec_pass.prev, rec_pass.cut, rec_pass.last_frame = True, {
+        "cam": frame - 1, "light": frame - 1, "move": frame - 1}, set(), frame
 
 
 def end_pass(scene, frame):
@@ -308,10 +312,98 @@ def cut_to(scene, key, frame=None):
     cam = next((c for c in shot_cameras(scene) if c["auteur_shot"] == key), None)
     if cam is None:
         return None
+    if moves.live.cam is not None and moves.live.cam != cam:
+        moves.stop_preview(scene)  # a previewed move ends at the cut
     scene.camera = cam
     if frame is not None:
         _place(scene, frame, "cam", cam.name, cam)
     return cam
+
+
+def _rig_at(scene, frame):
+    marks = [m for m in edit_markers(scene, "light") if m.frame <= frame]
+    return max(marks, key=lambda m: m.frame).name[len(LIGHT_PREFIX):] if marks else None
+
+
+def cut_at(scene, frame):
+    """The camera or light cut exactly at ``frame``, or None."""
+    cams = set(shot_cameras(scene))
+    return next((m for m in edit_markers(scene) if m.frame == frame and _kind(m, cams) in ("cam", "light")), None)
+
+
+def _save(scene):
+    take = active_take(scene)
+    if take is not None:
+        save_edit(scene, take)
+
+
+def make_cut(scene, frame=None):
+    """Commit what the view shows now as a cut at ``frame`` (default: the playhead): the previewed
+    camera angle, plus the previewed light rig if it differs from the edit's. No playback needed:
+    scrub anywhere, try angles, then cut. Returns the camera, or None if it isn't a shot angle."""
+    frame = scene.frame_current if frame is None else frame
+    cam = scene.camera
+    if cam is None or cam not in shot_cameras(scene):
+        return None
+    _place(scene, frame, "cam", cam.name, cam)
+    rig = scene.auteur_shots.light_rig
+    if rig != (_rig_at(scene, frame) or lights.OFF):
+        _place(scene, frame, "light", LIGHT_PREFIX + rig)
+    _save(scene)
+    return cam
+
+
+def shot_span(scene, frame=None):
+    """(start, end) of the camera shot at ``frame``: its cut up to the next cut (end None: to the end)."""
+    frame = scene.frame_current if frame is None else frame
+    cuts = sorted(m.frame for m in edit_markers(scene, "cam"))
+    start = max((f for f in cuts if f <= frame), default=scene.frame_start)
+    end = min((f for f in cuts if f > frame), default=None)
+    return start, end
+
+
+def relight(scene, rig, scope="SHOT", frame=None):
+    """Re-light the edit after the fact with rig ``rig``, paused, no playback.
+    CUT: a light cut at the playhead. SHOT: the whole camera shot under the playhead (the light
+    after it is kept). TAKE: the whole take, replacing every light cut."""
+    frame = scene.frame_current if frame is None else frame
+    marks = edit_markers(scene, "light")
+    if scope == "CUT":
+        _place(scene, frame, "light", LIGHT_PREFIX + rig)
+    elif scope == "SHOT":
+        start, end = shot_span(scene, frame)
+        after = (_rig_at(scene, end) or lights.OFF) if end is not None else None
+        for m in marks:
+            if m.frame >= start and (end is None or m.frame < end):
+                scene.timeline_markers.remove(m)
+        scene.timeline_markers.new(LIGHT_PREFIX + rig, frame=start)
+        if after is not None and after != rig and not any(m.frame == end for m in edit_markers(scene, "light")):
+            scene.timeline_markers.new(LIGHT_PREFIX + after, frame=end)
+    else:
+        for m in marks:
+            scene.timeline_markers.remove(m)
+        scene.timeline_markers.new(LIGHT_PREFIX + rig, frame=scene.frame_start)
+    _save(scene)
+    lights.apply(scene, rig)
+    return rig
+
+
+def edit_rig(scene, frame=None):
+    """Light rig the edit plays at ``frame`` (None: no light cuts yet, the lights stay as set)."""
+    return _rig_at(scene, scene.frame_current if frame is None else frame)
+
+
+def remove_cut(scene, frame=None):
+    """Delete the camera / light cut at ``frame``; the cut before it carries on. Returns how many went."""
+    frame = scene.frame_current if frame is None else frame
+    cams = set(shot_cameras(scene))
+    gone = [m for m in edit_markers(scene) if m.frame == frame and _kind(m, cams) in ("cam", "light")]
+    for m in gone:
+        scene.timeline_markers.remove(m)
+    if gone:
+        _save(scene)
+        scene.frame_set(frame)  # the camera / lights of the cut before take over
+    return len(gone)
 
 
 def light_to(scene, name, frame=None):
@@ -351,6 +443,7 @@ def clear_cuts(scene):
 @persistent
 def _on_frame_pre(scene, *_):
     _lights_at(scene, scene.frame_current)  # light cuts, during playback and at render
+    moves.apply(scene)  # camera moves, likewise
 
 
 @persistent
@@ -420,7 +513,17 @@ class AuteurShotSettings(bpy.types.PropertyGroup):
         name="Rig Only", default=True, update=lights._solo_update,
         description="While a rig is on, turn off the scene's own lights and dim the world to the rig's "
                     "ambient, so the rig is the whole look")
+    sharp_shadows: bpy.props.BoolProperty(
+        name="Sharp Shadows", default=True, update=lights._gain_update,
+        description="Pin-point rig lights with unfiltered shadows: blinds, windows and hats cut hard, "
+                    "ink-like shadows (off: each rig's own soft size)")
     framing: bpy.props.StringProperty(description="Camera angle being framed")
+    move_frames: bpy.props.IntProperty(
+        name="Length", default=0, min=0, soft_max=240, subtype="TIME",
+        description="Frames a new camera move takes (0: each move's natural length)")
+    move_strength: bpy.props.FloatProperty(
+        name="Strength", default=1.0, min=0.1, soft_max=3.0,
+        description="Size of new camera moves (1: a classic amount, scaled to the shot)")
 
 
 class AUTEUR_OT_shots_build(bpy.types.Operator):
@@ -445,7 +548,7 @@ class AUTEUR_OT_shots_build(bpy.types.Operator):
 class AUTEUR_OT_shot_cut(bpy.types.Operator):
     bl_idname = "auteur.shot_cut"
     bl_label = "Cut to Shot"
-    bl_description = "Cut to this camera (saved as a marker while recording)"
+    bl_description = ("Look through this camera. While a take records or the timeline plays (Record Cuts on) it's saved as a cut; paused, it only previews: press Make Cut to keep it")
     bl_options = {"REGISTER", "UNDO"}
 
     key: bpy.props.StringProperty()
@@ -458,7 +561,7 @@ class AUTEUR_OT_shot_cut(bpy.types.Operator):
 class AUTEUR_OT_shot_light(bpy.types.Operator):
     bl_idname = "auteur.shot_light"
     bl_label = "Light Rig"
-    bl_description = "Switch to this light rig (saved as a cut while recording)"
+    bl_description = ("Switch to this light rig. Saved as a cut while recording; paused, it previews: keep it for the shot, the take or from here with the buttons below")
     bl_options = {"REGISTER", "UNDO"}
 
     rig: bpy.props.StringProperty()
@@ -482,10 +585,75 @@ class AUTEUR_OT_shots_clear(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class AUTEUR_OT_make_cut(bpy.types.Operator):
+    bl_idname = "auteur.make_cut"
+    bl_label = "Make Cut"
+    bl_description = ("Cut to the angle you're previewing, at the playhead (plus its light rig, if you changed it). "
+                      "Pause anywhere, try angles, then cut: no playback needed")
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        return scene.camera is not None and scene.camera in shot_cameras(scene)
+
+    def execute(self, context):
+        cam = make_cut(context.scene)
+        if cam is None:
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Cut to {shot_label(cam)} at frame {context.scene.frame_current}")
+        return {"FINISHED"}
+
+
+class AUTEUR_OT_relight(bpy.types.Operator):
+    bl_idname = "auteur.relight"
+    bl_label = "Keep Light"
+    bl_description = "Keep the light rig you're previewing"
+    bl_options = {"REGISTER", "UNDO"}
+
+    scope: bpy.props.EnumProperty(items=[
+        ("CUT", "Cut Here", "Switch to this rig at the playhead"),
+        ("SHOT", "This Shot", "Light the whole camera shot under the playhead with this rig"),
+        ("TAKE", "Whole Take", "Light the whole take with this rig, replacing every light cut"),
+    ], default="SHOT")
+
+    @classmethod
+    def description(cls, context, props):
+        return {"CUT": "Switch to the previewed rig at the playhead",
+                "SHOT": "Light the whole camera shot under the playhead with the previewed rig",
+                "TAKE": "Light the whole take with the previewed rig, replacing every light cut"}[props.scope]
+
+    def execute(self, context):
+        relight(context.scene, context.scene.auteur_shots.light_rig, self.scope)
+        return {"FINISHED"}
+
+
+class AUTEUR_OT_remove_cut(bpy.types.Operator):
+    bl_idname = "auteur.remove_cut"
+    bl_label = "Remove Cut"
+    bl_description = "Delete the cut at the playhead: the shot before it carries on"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        return {"FINISHED"} if remove_cut(context.scene) else {"CANCELLED"}
+
+
 NUMBER_KEYS = {"ONE": "1", "TWO": "2", "THREE": "3", "FOUR": "4", "FIVE": "5",
                "SIX": "6", "SEVEN": "7", "EIGHT": "8", "NINE": "9", "ZERO": "0"}
-HINT = ("SHOT BOARD  1-9,0 shots  |  Q-P your angles  |  Shift+1-9 light rigs, Shift+0 scene lights  |  "
-        "Space play  |  Esc stop")
+HINT = ("SHOT BOARD  1-9,0 shots  |  Q-P angles  |  Shift+1-9 lights  |  ←→ pan ↑↓ tilt (Shift: truck/pedestal)  "
+        "Z/X push/pull  C/V zoom  B crash  N vertigo  ,/. orbit  G crane (Shift down)  J/L whip  K dutch  "
+        "H handheld  |  Enter cut here  |  Esc stop")
+MOVE_KEYS = {  # (key, shift) -> move
+    ("LEFT_ARROW", False): "Pan Left", ("RIGHT_ARROW", False): "Pan Right",
+    ("UP_ARROW", False): "Tilt Up", ("DOWN_ARROW", False): "Tilt Down",
+    ("LEFT_ARROW", True): "Truck Left", ("RIGHT_ARROW", True): "Truck Right",
+    ("UP_ARROW", True): "Pedestal Up", ("DOWN_ARROW", True): "Pedestal Down",
+    ("Z", False): "Push In", ("X", False): "Pull Out", ("C", False): "Zoom In", ("V", False): "Zoom Out",
+    ("B", False): "Crash Zoom", ("N", False): "Dolly Zoom", ("COMMA", False): "Orbit Left",
+    ("PERIOD", False): "Orbit Right", ("G", False): "Crane Up", ("G", True): "Crane Down",
+    ("J", False): "Whip Pan Left", ("L", False): "Whip Pan Right", ("K", False): "Dutch Roll",
+    ("H", False): "Handheld",
+}
 
 
 def hint(scene, context):
@@ -550,6 +718,10 @@ class AUTEUR_OT_shots_live(bpy.types.Operator):
         elif event.type in CUSTOM_KEYS and not event.shift and any(
                 c["auteur_shot"] == event.type for c in custom_cameras(scene)):
             cut_to(scene, event.type, record_frame(scene, context))
+        elif event.type in {"RET", "NUMPAD_ENTER"} and not event.shift:
+            make_cut(scene)  # paused: commit the previewed angle at the playhead
+        elif (event.type, event.shift) in MOVE_KEYS:
+            moves.trigger(scene, MOVE_KEYS[(event.type, event.shift)], context)
         else:
             return {"PASS_THROUGH"}
         for area in context.screen.areas:
@@ -602,6 +774,7 @@ def framing_camera(scene):
 def start_framing(context, cam):
     """Look through ``cam`` with the view locked to it, so orbiting / panning / zooming moves it."""
     scene = context.scene
+    moves.reset(cam)  # frame the camera itself, not a moment of a move
     scene.auteur_shots.framing = cam.name
     cam["auteur_backup"] = [v for row in cam.matrix_basis for v in row] + [cam.data.lens, cam.data.ortho_scale]
     space = context.space_data
@@ -772,7 +945,7 @@ class AUTEUR_OT_angle_delete(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (AuteurShotSettings, AUTEUR_OT_shots_build, AUTEUR_OT_shot_cut, AUTEUR_OT_shot_light,
+classes = (AuteurShotSettings, AUTEUR_OT_shots_build, AUTEUR_OT_shot_cut, AUTEUR_OT_make_cut, AUTEUR_OT_remove_cut, AUTEUR_OT_relight, AUTEUR_OT_shot_light,
            AUTEUR_OT_shots_clear, AUTEUR_OT_shots_live, AUTEUR_OT_direct_take, AUTEUR_OT_angle_add,
            AUTEUR_OT_angle_edit, AUTEUR_OT_angle_done, AUTEUR_OT_angle_cancel, AUTEUR_OT_angle_delete)
 
