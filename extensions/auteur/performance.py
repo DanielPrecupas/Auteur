@@ -1,7 +1,9 @@
-"""Performance stylizer: raw mocap -> deliberate, animated-looking acting.
+"""Acting: raw mocap -> deliberate, animated-looking acting.
 
 The raw action is never edited. ``stylize`` rebuilds ``<raw>.auteur`` from the raw
-action every time, so every setting stays editable.
+action every time, so every setting stays editable. The settings live on the scene
+(``scene.auteur_acting``) and apply to whichever take is loaded: change one and the
+loaded take re-stylizes by itself; turn Acting off and the raw capture plays.
 """
 import bpy
 import numpy as np
@@ -95,8 +97,8 @@ def _normalize_quats(curves):
 
 # --- main entry points ------------------------------------------------------
 
-def stylize(obj):
-    s = obj.auteur_perf
+def stylize(obj, s=None):
+    s = bpy.context.scene.auteur_acting if s is None else s
     raw = raw_action(obj)
     if raw is None:
         raise RuntimeError("Active object has no action to stylize")
@@ -179,116 +181,54 @@ def show_raw(obj):
         _assign(obj, raw)
 
 
-def show_stylized(obj):
-    raw = raw_action(obj)
-    styl = bpy.data.actions.get(raw.name + SUFFIX) if raw else None
-    if styl is not None:
-        _assign(obj, styl)
-    return styl
-
-
 # --- Blender glue -----------------------------------------------------------
 
-class AuteurPerfSettings(bpy.types.PropertyGroup):
+def _restyle():
+    from . import face
+    face.apply_acting(bpy.context.scene)
+    return None
+
+
+def _changed(self, context):
+    """Re-stylize the loaded take shortly after the last change (a slider drag sends many)."""
+    if bpy.app.timers.is_registered(_restyle):
+        bpy.app.timers.unregister(_restyle)
+    bpy.app.timers.register(_restyle, first_interval=0.2)
+
+
+class AuteurActingSettings(bpy.types.PropertyGroup):
+    on: bpy.props.BoolProperty(
+        name="Acting", default=False, update=_changed,
+        description="Play the loaded take stylized (smoothed, exaggerated, pose to pose). Off: the raw capture")
     smooth: bpy.props.FloatProperty(
         name="Smooth", description="Remove capture jitter (Gaussian sigma in frames)",
-        default=1.5, min=0.0, soft_max=6.0)
+        default=1.5, min=0.0, soft_max=6.0, update=_changed)
     exaggerate: bpy.props.FloatProperty(
-        name="Exaggerate", description="Push poses further from the clip average",
-        default=1.0, min=0.0, soft_min=0.5, soft_max=2.0)
+        name="Exaggerate", description="Push every pose further from the take's average: bigger acting",
+        default=1.0, min=0.0, soft_min=0.5, soft_max=2.0, update=_changed)
     pose_to_pose: bpy.props.BoolProperty(
-        name="Pose to Pose", description="Keep only key poses (where the body settles) and ease between them",
-        default=False)
+        name="Pose to Pose", description="Keep only key poses (where the actor settles) and ease between them",
+        default=False, update=_changed)
     pose_spacing: bpy.props.IntProperty(
-        name="Pose Spacing", description="Minimum frames between key poses", default=8, min=2, soft_max=30)
+        name="Pose Spacing", description="Minimum frames between key poses", default=8, min=2, soft_max=30,
+        update=_changed)
     hold: bpy.props.IntProperty(
-        name="Hold", description="Frames to hold each key pose before moving on", default=2, min=0, soft_max=12)
+        name="Hold", description="Frames to hold each key pose before moving on", default=2, min=0, soft_max=12,
+        update=_changed)
 
 
-def _anim_obj(context):
-    obj = context.active_object
-    return obj if obj and obj.animation_data and obj.animation_data.action else None
-
-
-class AUTEUR_OT_stylize(bpy.types.Operator):
-    bl_idname = "auteur.stylize"
-    bl_label = "Stylize Performance"
-    bl_description = "Rebuild the stylized take from the raw capture with the current settings"
-    bl_options = {"REGISTER", "UNDO"}
-
-    @classmethod
-    def poll(cls, context):
-        return _anim_obj(context) is not None
-
-    def execute(self, context):
-        try:
-            new = stylize(context.active_object)
-        except RuntimeError as e:
-            self.report({"ERROR"}, str(e))
-            return {"CANCELLED"}
-        self.report({"INFO"}, f"Stylized → {new.name}")
-        return {"FINISHED"}
-
-
-class AUTEUR_OT_new_take(bpy.types.Operator):
-    bl_idname = "auteur.new_take"
-    bl_label = "New Take"
-    bl_description = "Start a fresh, protected action for the next recording (never record into a stylized take)"
-    bl_options = {"REGISTER", "UNDO"}
-
-    @classmethod
-    def poll(cls, context):
-        obj = context.active_object
-        return obj is not None and obj.type == "ARMATURE"
-
-    def execute(self, context):
-        act = new_take(context.active_object)
-        self.report({"INFO"}, f"Recording goes to {act.name}")
-        return {"FINISHED"}
-
-
-class AUTEUR_OT_show_raw(bpy.types.Operator):
-    bl_idname = "auteur.show_raw"
-    bl_label = "Raw"
-    bl_description = "Play the untouched capture"
-    bl_options = {"REGISTER", "UNDO"}
-
-    @classmethod
-    def poll(cls, context):
-        return _anim_obj(context) is not None
-
-    def execute(self, context):
-        show_raw(context.active_object)
-        return {"FINISHED"}
-
-
-class AUTEUR_OT_show_stylized(bpy.types.Operator):
-    bl_idname = "auteur.show_stylized"
-    bl_label = "Stylized"
-    bl_description = "Play the stylized take"
-    bl_options = {"REGISTER", "UNDO"}
-
-    @classmethod
-    def poll(cls, context):
-        return _anim_obj(context) is not None
-
-    def execute(self, context):
-        if show_stylized(context.active_object) is None:
-            self.report({"WARNING"}, "No stylized take yet")
-            return {"CANCELLED"}
-        return {"FINISHED"}
-
-
-classes = (AuteurPerfSettings, AUTEUR_OT_new_take, AUTEUR_OT_stylize, AUTEUR_OT_show_raw, AUTEUR_OT_show_stylized)
+classes = (AuteurActingSettings,)
 
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    bpy.types.Object.auteur_perf = bpy.props.PointerProperty(type=AuteurPerfSettings)
+    bpy.types.Scene.auteur_acting = bpy.props.PointerProperty(type=AuteurActingSettings)
 
 
 def unregister():
-    del bpy.types.Object.auteur_perf
+    if bpy.app.timers.is_registered(_restyle):
+        bpy.app.timers.unregister(_restyle)
+    del bpy.types.Scene.auteur_acting
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
